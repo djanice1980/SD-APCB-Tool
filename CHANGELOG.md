@@ -2,6 +2,11 @@
 
 All notable changes to the APCB Memory Mod Tool.
 
+## [Unreleased]
+
+### Fixed
+- **CLI no longer mislabels `.fd` output as SPI-flashable (issue #48)** -- The `modify` command and the interactive REPL always printed "Flash via SPI programmer." and defaulted the output name to `.bin`, even when the input was a PE firmware update package (`.fd`). A `.fd` is never converted to a raw SPI image, so writing it to the flash chip with a programmer bricks the device. CLI flash guidance now branches on the actual output format (via `_is_pe_firmware`), matching the GUI: PE output is directed to the manufacturer tool (h2offt) with an explicit "do not SPI-flash" warning, and the interactive default output extension follows the input (`.fd` stays `.fd`). Added shared `_flash_guidance()` helper used by both CLI paths.
+
 ## [2.0.0] - 2026-03-01
 
 ### Added

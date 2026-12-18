@@ -1765,6 +1765,34 @@ def patch_screen(data: bytearray, screen_key: str) -> List[Tuple[int, str]]:
 # Modification Engine
 # ============================================================================
 
+def _flash_guidance(output_data: bytes, output_path: str,
+                    device_profile: Optional[dict] = None,
+                    signed: bool = False) -> List[str]:
+    """Return flash-instruction lines appropriate to the OUTPUT format.
+
+    A .fd input is an Insyde PE firmware *update package*; the tool patches it
+    in place but never converts it to a raw SPI image. Writing such a file to
+    the SPI chip with a programmer bricks the device, so PE output must be
+    flashed with the manufacturer tool (h2offt), not a CH341A. Only a genuine
+    raw image (not PE) is SPI-flashable. See issue #48.
+    """
+    lines: List[str] = []
+    if _is_pe_firmware(output_data):
+        if signed:
+            lines.append("Signed for h2offt. Inject the cert ESL into NVRAM before flashing.")
+        lines.append("PE firmware update package — flash with the manufacturer tool (e.g. h2offt).")
+        lines.append("Do NOT write this file to the SPI chip with a programmer; it is not a raw flash image.")
+    else:
+        lines.append("Ready for SPI flash.")
+        if device_profile:
+            flash_instr = device_profile.get('flash_instructions', '')
+            if isinstance(flash_instr, str) and flash_instr:
+                if '{filename}' in flash_instr:
+                    flash_instr = flash_instr.format(filename=os.path.basename(output_path))
+                lines.append(flash_instr)
+    return lines
+
+
 def modify_bios(input_path: str, output_path: str, target_gb: int,
                 modify_magic_byte: bool = False, entry_indices: Optional[List[int]] = None,
                 device: str = 'auto', screen: Optional[str] = None,
@@ -1948,6 +1976,7 @@ def modify_bios(input_path: str, output_path: str, target_gb: int,
             print(f"    0x{offset:08X}: 0x{old:02X} -> 0x{new:02X}")
     
     output_data = bytes(data)
+    signed = False
 
     # Sign if requested or if output is .fd
     should_sign = sign or output_path.lower().endswith('.fd')
@@ -1977,6 +2006,7 @@ def modify_bios(input_path: str, output_path: str, target_gb: int,
                         break
             signed_data, key_pem, cert_der = sign_firmware(output_data, signing_key, cert_path)
             output_data = signed_data
+            signed = True
             print(f"  Signed with PE Authenticode + _IFLASH flags updated")
             # Save key materials if freshly generated
             if not signing_key:
@@ -2037,13 +2067,8 @@ def modify_bios(input_path: str, output_path: str, target_gb: int,
     
     if all_ok:
         print(f"\n  *** MODIFICATION SUCCESSFUL ***")
-        print(f"  Flash via SPI programmer.")
-        if device_profile:
-            flash_instr = device_profile.get('flash_instructions', '')
-            if flash_instr:
-                if isinstance(flash_instr, str) and '{filename}' in flash_instr:
-                    flash_instr = flash_instr.format(filename=os.path.basename(output_path))
-                print(f"  {flash_instr}")
+        for line in _flash_guidance(output_data, output_path, device_profile, signed):
+            print(f"  {line}")
     else:
         print(f"\n  *** VERIFICATION FAILED ***")
         print(f"  DO NOT flash this file! Check for errors above.")
@@ -2438,6 +2463,7 @@ def _apply_changes(state: InteractiveState) -> bool:
             print(f"    0x{off:08X}: 0x{old:02X} -> 0x{new:02X}")
 
     output_data = bytes(data)
+    signed = False
 
     # 3. Sign if requested or if output is .fd
     should_sign = state.sign or state.output_path.lower().endswith('.fd')
@@ -2468,6 +2494,7 @@ def _apply_changes(state: InteractiveState) -> bool:
                         break
             signed_data, key_pem, cert_der = sign_firmware(output_data, signing_key, cert_path)
             output_data = signed_data
+            signed = True
             print(f"  {c.OK}Signed with PE Authenticode + _IFLASH flags updated{c.RESET}")
             if not signing_key:
                 with open(key_file, 'wb') as f:
@@ -2521,7 +2548,8 @@ def _apply_changes(state: InteractiveState) -> bool:
 
     if all_ok:
         print(f"\n  {c.OK}{c.BOLD}*** MODIFICATION SUCCESSFUL ***{c.RESET}")
-        print(f"  Flash via SPI programmer.")
+        for line in _flash_guidance(output_data, state.output_path, state.device_profile, signed):
+            print(f"  {line}")
     else:
         print(f"\n  {c.ERR}{c.BOLD}*** VERIFICATION FAILED ***{c.RESET}")
         print(f"  {c.ERR}DO NOT flash this file!{c.RESET}")
@@ -3121,10 +3149,16 @@ Supported devices:
             if not os.path.isfile(input_path):
                 print(f"  {c.ERR}File not found: {input_path}{c.RESET}")
                 sys.exit(1)
-            # Generate default output name
+            # Generate default output name. A PE firmware package (.fd) must
+            # keep a .fd extension — it is not a raw SPI image (issue #48).
             from pathlib import Path
             p = Path(input_path)
-            default_out = str(p.parent / f"{p.stem}_modified.bin")
+            try:
+                with open(input_path, 'rb') as _f:
+                    _out_ext = '.fd' if _is_pe_firmware(_f.read(2)) else '.bin'
+            except OSError:
+                _out_ext = '.bin'
+            default_out = str(p.parent / f"{p.stem}_modified{_out_ext}")
             output_path = input(f"  {c.PROMPT}Output file path [{os.path.basename(default_out)}]: {c.RESET}").strip().strip('"').strip("'")
             if not output_path:
                 output_path = default_out
