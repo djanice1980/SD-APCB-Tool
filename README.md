@@ -87,7 +87,7 @@ When you enter interactive mode, you'll see a summary of the loaded firmware:
 
 ```
   ========================================================================
-    APCB Memory Configuration Tool v2.0.0 -- Interactive Mode
+    APCB Memory Configuration Tool v2.0.1 -- Interactive Mode
   ========================================================================
 
   Device:  Steam Deck (auto-detected)

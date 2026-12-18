@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-APCB Memory Configuration Tool v2.0.0
+APCB Memory Configuration Tool v2.0.1
 ======================================
 Automated BIOS modification tool for handheld gaming device RAM upgrades.
 
@@ -73,7 +73,7 @@ class MemoryTarget(IntEnum):
 # Constants
 # ============================================================================
 
-TOOL_VERSION = "2.0.0"
+TOOL_VERSION = "2.0.1"
 
 # Steam Deck firmware filename prefixes for LCD vs OLED variant detection
 SD_LCD_PREFIX = 'F7A'                            # Jupiter (LCD) firmware files
