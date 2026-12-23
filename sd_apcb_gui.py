@@ -681,6 +681,54 @@ def build_esl(cert_der: bytes) -> bytes:
     return struct.pack('<I', 0x00000007) + bytes(esl)
 
 
+def _read_cert_der(cert_path: str) -> bytes:
+    """Read an X.509 certificate as DER from a .der file or an .esl made by build_esl()."""
+    with open(cert_path, 'rb') as f:
+        blob = f.read()
+    if cert_path.lower().endswith('.esl'):
+        # 4 attribute bytes + 28 byte list header + 16 byte owner GUID, then the cert
+        if blob[4:20] != _EFI_CERT_X509_GUID or len(blob) <= 48:
+            raise ValueError(f"Not an X.509 signature list: {cert_path}")
+        blob = blob[48:]
+    return blob
+
+
+def _find_signing_cert(key_path: str, *dirs: str) -> Optional[str]:
+    """Find the saved certificate that belongs to a signing key.
+
+    The firmware, NVRAM and isflash.bin must all use the same certificate, so a
+    reused key has to keep its certificate. Files for a different key are skipped.
+    """
+    from cryptography import x509 as _x509
+    from cryptography.hazmat.primitives.serialization import load_pem_private_key
+    with open(key_path, 'rb') as f:
+        public = load_pem_private_key(f.read(), password=None).public_key().public_numbers()
+    base = os.path.splitext(key_path)[0]
+    candidates = [base + ext for ext in ('.der', '_cert.der', '.cert.der')]
+    for d in (os.path.dirname(key_path) or '.',) + dirs:
+        candidates += [os.path.join(d, 'signing_cert.der'), os.path.join(d, 'signing_cert.esl')]
+    for path in candidates:
+        if not os.path.isfile(path):
+            continue
+        try:
+            cert = _x509.load_der_x509_certificate(_read_cert_der(path))
+            if cert.public_key().public_numbers() == public:
+                return path
+        except (ValueError, AttributeError):
+            continue
+    return None
+
+
+def _save_signing_files(out_dir: str, cert_der: bytes, new_key_pem: Optional[bytes] = None) -> None:
+    """Write the certificate (.der and .esl), and the key if it is new, to out_dir."""
+    files = {'signing_cert.der': cert_der, 'signing_cert.esl': build_esl(cert_der)}
+    if new_key_pem is not None:
+        files['signing_key.pem'] = new_key_pem
+    for name, content in files.items():
+        with open(os.path.join(out_dir, name), 'wb') as f:
+            f.write(content)
+
+
 def _compute_pe_checksum(data):
     """Compute PE checksum (same algorithm as Windows MapFileAndCheckSum)."""
     pe_offset = struct.unpack_from('<I', data, 0x3C)[0]
@@ -918,20 +966,14 @@ def sign_firmware(data_in: bytes, key_path: str = None, cert_path: str = None) -
         with open(key_path, 'rb') as f:
             key_pem = f.read()
         key = load_pem_private_key(key_pem, password=None)
-        with open(cert_path, 'rb') as f:
-            cert_der = f.read()
+        cert_der = _read_cert_der(cert_path)
     elif key_path:
         with open(key_path, 'rb') as f:
             key_pem = f.read()
         key = load_pem_private_key(key_pem, password=None)
-        # Try to find cert alongside key
-        base = os.path.splitext(key_path)[0]
-        for ext in ('.der', '_cert.der', '.cert.der'):
-            cp = base + ext
-            if os.path.isfile(cp):
-                with open(cp, 'rb') as f:
-                    cert_der = f.read()
-                break
+        found = _find_signing_cert(key_path)
+        if found:
+            cert_der = _read_cert_der(found)
         else:
             now = datetime.datetime.now(datetime.timezone.utc)
             subject = issuer = Name([NameAttribute(NameOID.COMMON_NAME, "SD APCB Tool")])
@@ -1930,10 +1972,7 @@ class APCBToolGUI:
                 timing_note = f" | SPD tCK: {mts} MT/s (0x{t['tCK']:02X})"
             self._log(f"    [{mod['index']+1}] → {density_note}{name_note}{timing_note}", 'dim')
         if _is_pe_firmware(self.loaded_data):
-            if op.lower().endswith('.fd'):
-                self._log(f"  Output: PE firmware (.fd) — will be signed for h2offt", 'dim')
-            else:
-                self._log(f"  Output: Flash via manufacturer tool (e.g. h2offt)", 'dim')
+            self._log(f"  Output: PE firmware (.fd) — will be signed (experimental)", 'dim')
         else:
             self._log(f"  Output: SPI flash ready", 'dim')
         # Resolve screen selection to profile key
@@ -1966,10 +2005,10 @@ class APCBToolGUI:
             signing_info = None
             if op.lower().endswith('.fd') and _is_pe_firmware(self.loaded_data):
                 if _check_signing_available():
-                    self._log(f"\n  Signing firmware for h2offt...", 'accent')
+                    self._log(f"\n  Signing firmware...", 'accent')
                     out_dir = os.path.dirname(op) or '.'
                     key_file = os.path.join(out_dir, 'signing_key.pem')
-                    esl_file = os.path.join(out_dir, 'signing_cert.esl')
+                    cert_file = os.path.join(out_dir, 'signing_cert.der')
                     existing_key = None
                     # Check for existing key in output directory
                     if os.path.isfile(key_file):
@@ -1980,21 +2019,14 @@ class APCBToolGUI:
                             existing_key = key_file
                             self._log(f"  Reusing existing signing key", 'dim')
                     # Find cert alongside key if reusing
-                    cert_path = None
-                    if existing_key:
-                        cert_der_path = os.path.join(out_dir, 'signing_cert.der')
-                        if os.path.isfile(cert_der_path):
-                            cert_path = cert_der_path
+                    cert_path = _find_signing_cert(existing_key) if existing_key else None
                     signed_data, key_pem, cert_der = sign_firmware(od, existing_key, cert_path)
                     od = signed_data
-                    if not existing_key:
-                        with open(key_file, 'wb') as f: f.write(key_pem)
-                        esl_blob = build_esl(cert_der)
-                        with open(esl_file, 'wb') as f: f.write(esl_blob)
+                    _save_signing_files(out_dir, cert_der, None if existing_key else key_pem)
                     self._log(f"  Signed with PE Authenticode", 'success')
                     self._log(f"  Key:  {os.path.basename(key_file)}", 'dim')
-                    self._log(f"  ESL:  {os.path.basename(esl_file)} (inject into NVRAM before flashing)", 'dim')
-                    signing_info = {'key': key_file, 'esl': esl_file}
+                    self._log(f"  Cert: {os.path.basename(cert_file)} (and .esl)", 'dim')
+                    signing_info = {'key': key_file, 'cert': cert_file}
                 else:
                     self._log(f"\n  WARNING: cryptography library not available, saving unsigned", 'warning')
                     self._log(f"  Install with: pip install cryptography", 'dim')
@@ -2023,10 +2055,11 @@ class APCBToolGUI:
                 dev_name = self.device_profile['name'] if self.device_profile else 'device'
                 is_pe = _is_pe_firmware(self.loaded_data)
                 if signing_info:
-                    flash_msg = "Signed for h2offt. Inject cert ESL into NVRAM before flashing."
+                    flash_msg = ("EXPERIMENTAL: flashing this with h2offt is not confirmed to work, and needs "
+                                 "more steps on the Steam Deck. Read 'Firmware Signing' in the README first.")
                     self._log(f"  {flash_msg}", 'success')
                 elif is_pe:
-                    flash_msg = "Flash via manufacturer tool (e.g. h2offt)."
+                    flash_msg = "Not signed. The Steam Deck is expected to reject this file."
                     self._log(f"  {flash_msg}", 'success')
                 else:
                     flash_msg = "Ready for SPI flash."
@@ -2035,7 +2068,7 @@ class APCBToolGUI:
                 if screen_key: msg += f"\n{SCREEN_PROFILES[screen_key]['name']} screen patch applied."
                 if signing_info:
                     msg += f"\nSigned with self-signed certificate."
-                    msg += f"\nESL: {os.path.basename(signing_info['esl'])}"
+                    msg += f"\nCertificate: {os.path.basename(signing_info['cert'])}"
                     msg += f"\n\n{flash_msg}"
                 else:
                     msg += f"\n\n{flash_msg}"

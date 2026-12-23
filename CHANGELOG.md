@@ -8,6 +8,14 @@ All notable changes to the APCB Memory Mod Tool.
 - **DMI restore no longer accepts `.fd` files (issue #48)** -- `dmi-import` and the GUI's Import DMI took a `.fd` update package as the target, then said to write the result with an SPI programmer. The README recovery steps said the same. The result was still a `.fd` package, so writing it to the chip would brick the device. Both now require a raw SPI image, and the README steps are corrected.
 - **A `.fd` input can no longer be saved as `.bin` (issue #48)** -- The CLI and GUI now refuse any output name that does not end in `.fd` when the input is a `.fd` package. The GUI save dialog no longer offers "BIN files (SPI)" for these files.
 - **CLI signing no longer crashes** -- `sd_apcb_tool.py` was missing the `datetime` and `hashlib` imports since signing was restored in 2.0.0, so saving a `.fd` from the CLI stopped with a `NameError` before writing the file.
+- **`secureflash_resign.py` wrote invalid signatures** -- It hashed the wrong bytes, so the signature on `isflash.bin` could never verify. It now uses the same signing code as the main tool.
+- **One certificate is used throughout** -- The certificate was never saved, so reusing a key or running `secureflash_resign.py` created a new one that did not match the signed firmware. The tool now saves `signing_cert.der` and reuses it with its key. `secureflash_resign.py` stops if the certificate is missing or belongs to another key.
+- **`secureflash_resign.py` no longer leaves a half-finished setup** -- If an NVRAM or `isflash.bin` write fails, it undoes its changes and exits with an error. Before, it could report success without `SecureFlashSetupMode` being set. It also replaces NVRAM variables left from an earlier run.
+
+### Changed
+- **Signing messages** -- The CLI and GUI no longer say a signed `.fd` is ready for h2offt once the `.esl` is copied into NVRAM. They now say this route is experimental and point to the README.
+- **README signing section rewritten (issue #46)** -- It pointed to `signing/` scripts that no longer exist and described h2offt flashing as working. It now says that route is experimental and unconfirmed, and lists what it needs.
+- **README screen patches marked experimental (issue #48)** -- Removed the claim that the patch is the same as what the screen vendors do.
 
 ## [2.0.1] - 2026-12-17
 

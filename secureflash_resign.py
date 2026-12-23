@@ -11,7 +11,11 @@ The three steps (based on Hydroph0bia PoC):
   2. Set SecureFlashSetupMode=1 (non-volatile NVRAM trigger)
   3. Re-sign isflash.bin with the same custom cert
 
-Run AFTER h2offt has staged firmware, BEFORE rebooting.
+EXPERIMENTAL: not tested on hardware. A failed flash can brick the device, so
+have an SPI programmer and a dump of your own chip before trying it.
+
+Run AFTER h2offt has staged firmware, BEFORE rebooting. Keep signing_cert.der
+(saved with the signed .fd) next to the key file.
 
 Usage:
   # Stage firmware with h2offt first:
@@ -32,7 +36,6 @@ Reference:
 """
 
 import argparse
-import datetime
 import hashlib
 import os
 import shutil
@@ -45,7 +48,7 @@ import sys
 # Constants
 # ============================================================================
 
-SCRIPT_VERSION = "1.0.0"
+SCRIPT_VERSION = "1.1.0"
 
 # SecureFlash NVRAM variable GUID (from Hydroph0bia PoC)
 SECUREFLASH_GUID = "382af2bb-ffff-abcd-aaee-cce099338877"
@@ -71,6 +74,16 @@ SD_APCB_OWNER_GUID = bytes([
     0x50, 0x41, 0x44, 0x53, 0x42, 0x43, 0x4f, 0x54,
     0x4f, 0x4c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01
 ])
+
+# OIDs used in Authenticode signatures
+_OID_PKCS7_SIGNED_DATA = '1.2.840.113549.1.7.2'
+_OID_SPC_INDIRECT_DATA = '1.3.6.1.4.1.311.2.1.4'
+_OID_SPC_PE_IMAGE_DATA = '1.3.6.1.4.1.311.2.1.15'
+_OID_SPC_SP_OPUS_INFO  = '1.3.6.1.4.1.311.2.1.12'
+_OID_SHA256            = '2.16.840.1.101.3.4.2.1'
+_OID_RSA_ENCRYPTION    = '1.2.840.113549.1.1.1'
+_OID_CONTENT_TYPE      = '1.2.840.113549.1.9.3'
+_OID_MESSAGE_DIGEST    = '1.2.840.113549.1.9.4'
 
 # Known ESP mount points on SteamOS and other Linux distros
 ESP_MOUNT_CANDIDATES = [
@@ -198,147 +211,141 @@ def build_esl(cert_der: bytes) -> bytes:
 # ============================================================================
 
 def _compute_pe_checksum(data):
-    """Compute PE checksum per Windows MapFileAndCheckSum algorithm."""
+    """Compute PE checksum (same algorithm as Windows MapFileAndCheckSum)."""
+    pe_offset = struct.unpack_from('<I', data, 0x3C)[0]
+    checksum_offset = pe_offset + 4 + 20 + 64
+
     checksum = 0
-    pe_off = struct.unpack_from('<I', data, 0x3C)[0]
-    cksum_off = pe_off + 4 + 20 + 64
-    for i in range(0, len(data) - 1, 2):
-        if i == cksum_off or i == cksum_off + 2:
+    remainder = len(data) % 4
+    for i in range(0, len(data) - remainder, 4):
+        if i == checksum_offset:
             continue
-        val = data[i] | (data[i + 1] << 8)
-        checksum += val
+        val = struct.unpack_from('<I', data, i)[0]
+        checksum = (checksum & 0xFFFFFFFF) + val + (checksum >> 32)
         checksum = (checksum & 0xFFFF) + (checksum >> 16)
-    if len(data) % 2:
-        checksum += data[-1]
+
+    if remainder:
+        val = int.from_bytes(data[-(remainder):] + b'\x00' * (4 - remainder), 'little')
+        checksum = (checksum & 0xFFFFFFFF) + val + (checksum >> 32)
         checksum = (checksum & 0xFFFF) + (checksum >> 16)
+
     checksum = (checksum & 0xFFFF) + (checksum >> 16)
-    checksum += len(data)
-    return checksum & 0xFFFFFFFF
+    return (checksum + len(data)) & 0xFFFFFFFF
 
 
 def _compute_authenticode_hash(data):
-    """Compute PE Authenticode hash per Microsoft specification."""
-    pe_off = struct.unpack_from('<I', data, 0x3C)[0]
-    opt_start = pe_off + 4 + 20
+    """Compute the Authenticode PE hash per Microsoft's specification."""
+    pe_offset = struct.unpack_from('<I', data, 0x3C)[0]
+    coff_start = pe_offset + 4
+    num_sections = struct.unpack_from('<H', data, coff_start + 2)[0]
+    opt_header_size = struct.unpack_from('<H', data, coff_start + 16)[0]
+
+    opt_start = coff_start + 20
     magic = struct.unpack_from('<H', data, opt_start)[0]
-    cksum_off = opt_start + 64
+    checksum_offset = opt_start + 64
     dd_start = opt_start + (112 if magic == 0x20B else 96)
-    secdir_off = dd_start + 32
-    num_dd = struct.unpack_from('<I', data, dd_start - 4)[0] if magic == 0x20B else \
-             struct.unpack_from('<I', data, opt_start + 92)[0]
-    header_size = struct.unpack_from('<I', data, opt_start + 60 if magic == 0x20B else opt_start + 44)[0]
+    secdir_offset = dd_start + 32
+
+    size_of_headers = struct.unpack_from('<I', data, opt_start + 60)[0]
+    section_table_offset = opt_start + opt_header_size
 
     h = hashlib.sha256()
-    # Hash up to checksum
-    h.update(data[:cksum_off])
-    # Skip checksum (4 bytes)
-    after_cksum = cksum_off + 4
-    # Hash from after checksum to security directory
-    h.update(data[after_cksum:secdir_off])
-    # Skip security directory entry (8 bytes)
-    after_secdir = secdir_off + 8
-    # Hash rest of header
-    h.update(data[after_secdir:header_size])
-    # Hash sections in file order
-    num_sections = struct.unpack_from('<H', data, pe_off + 6)[0]
-    opt_size = struct.unpack_from('<H', data, pe_off + 20)[0]
-    section_start = opt_start + opt_size
+    h.update(data[:checksum_offset])
+    h.update(data[checksum_offset + 4:secdir_offset])
+    h.update(data[secdir_offset + 8:size_of_headers])
+
     sections = []
     for i in range(num_sections):
-        off = section_start + i * 40
-        raw_ptr = struct.unpack_from('<I', data, off + 20)[0]
-        raw_size = struct.unpack_from('<I', data, off + 16)[0]
-        if raw_size > 0 and raw_ptr > 0:
+        sec_off = section_table_offset + i * 40
+        raw_size = struct.unpack_from('<I', data, sec_off + 16)[0]
+        raw_ptr = struct.unpack_from('<I', data, sec_off + 20)[0]
+        if raw_size > 0:
             sections.append((raw_ptr, raw_size))
-    sections.sort()
+    sections.sort(key=lambda s: s[0])
+
+    sum_of_bytes_hashed = size_of_headers
     for ptr, size in sections:
-        end = min(ptr + size, len(data))
-        h.update(data[ptr:end])
-    # Hash trailing data (excluding cert table)
-    sec_va = struct.unpack_from('<I', data, secdir_off)[0]
-    sec_sz = struct.unpack_from('<I', data, secdir_off + 4)[0]
-    if sections:
-        last_ptr, last_size = sections[-1]
-        after_sections = last_ptr + last_size
-    else:
-        after_sections = header_size
-    cert_end = sec_va + sec_sz if sec_va > 0 else len(data)
-    if after_sections < cert_end and after_sections < len(data):
-        h.update(data[after_sections:min(cert_end, len(data))])
+        h.update(data[ptr:ptr + size])
+        end = ptr + size
+        if end > sum_of_bytes_hashed:
+            sum_of_bytes_hashed = end
+
+    file_end = len(data)
+    if sum_of_bytes_hashed < file_end:
+        h.update(data[sum_of_bytes_hashed:file_end])
+
     return h.digest()
 
 
+def _build_spc_indirect_data(pe_hash):
+    """Build SPC_INDIRECT_DATA_CONTENT for Authenticode."""
+    spc_flags = _der_tag(0x03, bytes([0x00]))
+    spc_link = _der_context(0, b'', constructed=False)
+    spc_file = _der_context(2, spc_link)
+    spc_pe_data = _der_sequence(spc_flags + _der_context(0, spc_file))
+    spc_attr = _der_sequence(_der_oid(_OID_SPC_PE_IMAGE_DATA) + spc_pe_data)
+    digest_algo = _der_sequence(_der_oid(_OID_SHA256) + _der_null())
+    digest_info = _der_sequence(digest_algo + _der_octet_string(pe_hash))
+    inner_content = spc_attr + digest_info
+    return _der_sequence(inner_content), inner_content
+
+
+def _build_auth_attrs(spc_inner_content):
+    """Build authenticated attributes for PKCS#7 signer info."""
+    attr_opus = _der_sequence(
+        _der_oid(_OID_SPC_SP_OPUS_INFO) +
+        _der_set(_der_sequence(b'')))
+    attr_ct = _der_sequence(
+        _der_oid(_OID_CONTENT_TYPE) + _der_set(_der_oid(_OID_SPC_INDIRECT_DATA)))
+    content_hash = hashlib.sha256(spc_inner_content).digest()
+    attr_md = _der_sequence(
+        _der_oid(_OID_MESSAGE_DIGEST) + _der_set(_der_octet_string(content_hash)))
+    attrs = sorted([attr_opus, attr_ct, attr_md], key=lambda x: x)
+    return b''.join(attrs)
+
+
 def _build_pkcs7(pe_hash, cert_der, private_key):
-    """Build PKCS#7 SignedData structure for PE Authenticode."""
-    from cryptography.hazmat.primitives.asymmetric import padding as _padding
+    """Build complete PKCS#7 SignedData for Authenticode."""
     from cryptography.hazmat.primitives import hashes as _hashes
+    from cryptography.hazmat.primitives.asymmetric import padding as _padding
+    from cryptography import x509 as _x509
 
-    sha256_oid = _der_oid("2.16.840.1.101.3.4.2.1")
-    rsa_oid = _der_oid("1.2.840.113549.1.1.1")
-    sha256rsa_oid = _der_oid("1.2.840.113549.1.1.11")
-    content_type_oid = _der_oid("1.2.840.113549.1.9.3")
-    message_digest_oid = _der_oid("1.2.840.113549.1.9.4")
-    spc_indirect_oid = _der_oid("1.3.6.1.4.1.311.2.1.4")
-    spc_pe_image_oid = _der_oid("1.3.6.1.4.1.311.2.1.15")
-    signed_data_oid = _der_oid("1.2.840.113549.1.7.2")
-    opus_oid = _der_oid("1.3.6.1.4.1.311.2.1.12")
+    cert = _x509.load_der_x509_certificate(cert_der)
+    serial = cert.serial_number
+    issuer_der = cert.issuer.public_bytes()
 
-    # SPC_INDIRECT_DATA_CONTENT
-    pe_image_data = _der_sequence(spc_pe_image_oid + _der_sequence(
-        _der_tag(0x03, b'\x00') + _der_context(0, _der_context(2, b'', False), True)
-    ))
-    digest_info = _der_sequence(_der_sequence(sha256_oid + _der_null()) + _der_octet_string(pe_hash))
-    spc_content = _der_sequence(pe_image_data + digest_info)
+    spc_content, spc_inner = _build_spc_indirect_data(pe_hash)
+    content_info = _der_sequence(
+        _der_oid(_OID_SPC_INDIRECT_DATA) + _der_context(0, spc_content))
+    sha256_algo = _der_sequence(_der_oid(_OID_SHA256) + _der_null())
+    digest_algos = _der_set(sha256_algo)
+    certificates = _der_context(0, cert_der)
 
-    # Authenticated attributes
-    now = datetime.datetime.now(datetime.timezone.utc)
-    opus_attr = _der_sequence(opus_oid + _der_set(_der_sequence(b'')))
-    ct_attr = _der_sequence(content_type_oid + _der_set(spc_indirect_oid))
-    md_attr = _der_sequence(message_digest_oid + _der_set(
-        _der_octet_string(hashlib.sha256(spc_content).digest())
-    ))
-    auth_attrs = opus_attr + ct_attr + md_attr
-    auth_attrs_set = _der_context(0, auth_attrs, True)
+    auth_attrs_content = _build_auth_attrs(spc_inner)
+    attrs_for_signing = _der_set(auth_attrs_content)
+    signature = private_key.sign(attrs_for_signing, _padding.PKCS1v15(), _hashes.SHA256())
 
-    # Sign the authenticated attributes
-    auth_attrs_for_sign = _der_set(auth_attrs)
-    signature = private_key.sign(auth_attrs_for_sign, _padding.PKCS1v15(), _hashes.SHA256())
+    issuer_and_serial = _der_sequence(issuer_der + _der_integer(serial))
+    rsa_algo = _der_sequence(_der_oid(_OID_RSA_ENCRYPTION) + _der_null())
 
-    # Extract issuer and serial from cert
-    from cryptography.x509 import load_der_x509_certificate
-    cert_obj = load_der_x509_certificate(cert_der)
-    issuer_der = cert_obj.issuer.public_bytes()
-    serial_der = _der_integer(cert_obj.serial_number)
-
-    # Signer info
     signer_info = _der_sequence(
-        _der_integer(1) +
-        _der_sequence(issuer_der + serial_der) +
-        _der_sequence(sha256_oid + _der_null()) +
-        auth_attrs_set +
-        _der_sequence(rsa_oid + _der_null()) +
-        _der_octet_string(signature)
-    )
+        _der_integer(1) + issuer_and_serial + sha256_algo +
+        _der_context(0, auth_attrs_content) + rsa_algo +
+        _der_octet_string(signature))
 
-    # SignedData
     signed_data = _der_sequence(
-        _der_integer(1) +
-        _der_set(_der_sequence(sha256_oid + _der_null())) +
-        _der_sequence(spc_indirect_oid + _der_context(0, spc_content, True)) +
-        _der_context(0, cert_der, True) +
-        _der_set(signer_info)
-    )
+        _der_integer(1) + digest_algos + content_info + certificates + _der_set(signer_info))
 
-    return _der_sequence(signed_data_oid + _der_context(0, signed_data, True))
+    return _der_sequence(
+        _der_oid(_OID_PKCS7_SIGNED_DATA) + _der_context(0, signed_data))
 
 
-def _build_win_certificate(pkcs7_data):
-    """Build WIN_CERTIFICATE_PKCS_SIGNED_DATA structure (8-byte aligned)."""
-    # WIN_CERTIFICATE header: dwLength(4) + wRevision(2) + wCertType(2)
-    body_len = 8 + len(pkcs7_data)
-    aligned = (body_len + 7) & ~7
-    pad = aligned - body_len
-    return struct.pack('<IHH', aligned, 0x0200, 0x0002) + pkcs7_data + b'\x00' * pad
+def _build_win_certificate(pkcs7_blob):
+    """Build a WIN_CERTIFICATE structure (8-byte aligned) from a PKCS#7 blob."""
+    wc_len = (8 + len(pkcs7_blob) + 7) & ~7
+    win_cert = struct.pack('<IHH', wc_len, 0x0200, 0x0002) + pkcs7_blob
+    win_cert += b'\x00' * (wc_len - len(win_cert))
+    return win_cert
 
 
 def sign_pe(data_in: bytes, private_key, cert_der: bytes) -> bytes:
@@ -366,6 +373,8 @@ def sign_pe(data_in: bytes, private_key, cert_der: bytes) -> bytes:
     old_sz = struct.unpack_from('<I', data, secdir_offset + 4)[0]
     if old_va > 0 and old_va < len(data):
         data = data[:old_va]
+    # The certificate table must start on an 8-byte boundary
+    data.extend(b'\x00' * (-len(data) % 8))
 
     # Clear fields for hash computation
     struct.pack_into('<I', data, secdir_offset, 0)
@@ -404,6 +413,18 @@ def sign_pe(data_in: bytes, private_key, cert_der: bytes) -> bytes:
 # ============================================================================
 # ESP / isflash.bin discovery
 # ============================================================================
+
+def load_cert_der(cert_path: str) -> bytes:
+    """Read an X.509 certificate as DER from a .der file or an .esl made by build_esl()."""
+    with open(cert_path, 'rb') as f:
+        blob = f.read()
+    if cert_path.lower().endswith('.esl'):
+        # 4 attribute bytes + 28 byte list header + 16 byte owner GUID, then the cert
+        if blob[4:20] != EFI_CERT_X509_GUID or len(blob) <= 48:
+            raise ValueError(f"Not an X.509 signature list: {cert_path}")
+        blob = blob[48:]
+    return blob
+
 
 def find_esp_mount() -> str:
     """Find the EFI System Partition mount point."""
@@ -483,6 +504,11 @@ def _remove_efivar(path: str, name: str) -> bool:
 
 def inject_nvram(esl_blob: bytes):
     """Write SecureFlashCertData and SecureFlashSetupMode to NVRAM."""
+    # Existing variables are immutable in efivarfs, so clear them first. Otherwise
+    # the write fails and looks like patched firmware.
+    if not revert_nvram(quiet=True):
+        _abort("Could not replace the existing SecureFlash variables.")
+
     # Write SecureFlashCertData
     try:
         with open(CERT_VAR_PATH, 'wb') as f:
@@ -499,8 +525,8 @@ def inject_nvram(esl_blob: bytes):
         _abort(f"NVRAM write failed: {e}")
 
     attrs, data = _read_efivar(CERT_VAR_PATH)
-    if attrs is None:
-        _abort("Certificate injection failed — could not read back variable.")
+    if data != esl_blob[4:]:
+        _abort("Certificate injection failed: the variable does not read back correctly.")
     _status("OK", "SecureFlashCertData injected into NVRAM.")
 
     # Set SecureFlashSetupMode trigger
@@ -509,22 +535,22 @@ def inject_nvram(esl_blob: bytes):
         with open(MODE_VAR_PATH, 'wb') as f:
             f.write(mode_blob)
     except OSError as e:
-        _status("WARN", f"Could not set SecureFlashSetupMode: {e}")
-        return
+        _abort(f"Could not set SecureFlashSetupMode: {e}")
 
     attrs, data = _read_efivar(MODE_VAR_PATH)
     if attrs is not None and len(data) >= 1 and data[0] == 1:
         _status("OK", "SecureFlashSetupMode trigger set (value=1).")
     else:
-        _status("WARN", "SecureFlashSetupMode may not have persisted.")
+        _abort("SecureFlashSetupMode does not read back correctly.")
 
 
-def revert_nvram():
+def revert_nvram(quiet: bool = False):
     """Remove SecureFlash NVRAM variables."""
     has_cert = os.path.exists(CERT_VAR_PATH)
     has_mode = os.path.exists(MODE_VAR_PATH)
     if not has_cert and not has_mode:
-        _status("SKIP", "No SecureFlash variables found in NVRAM.")
+        if not quiet:
+            _status("SKIP", "No SecureFlash variables found in NVRAM.")
         return True
     success = True
     if has_cert:
@@ -551,7 +577,8 @@ def main():
     parser.add_argument('--key', metavar='KEY_PEM',
                         help='Path to RSA private key PEM file (from sd_apcb_tool.py --sign)')
     parser.add_argument('--cert', metavar='CERT_DER',
-                        help='Path to X.509 certificate DER file (auto-detected if omitted)')
+                        help='Certificate the firmware was signed with, .der or .esl '
+                             '(default: signing_cert.der next to the key)')
     parser.add_argument('--revert', action='store_true',
                         help='Remove SecureFlash NVRAM variables and exit')
     parser.add_argument('--esp', metavar='MOUNT',
@@ -591,10 +618,7 @@ def main():
     _status("STEP", "Loading signing key...")
     try:
         from cryptography.hazmat.primitives.serialization import load_pem_private_key
-        from cryptography.hazmat.primitives import hashes as _hashes
-        from cryptography.x509 import CertificateBuilder, Name, NameAttribute, NameOID
         from cryptography import x509 as _x509
-        from cryptography.hazmat.primitives.serialization import Encoding
     except ImportError:
         _abort("cryptography library not installed.\n"
                "         Install with: pip install cryptography")
@@ -603,42 +627,23 @@ def main():
         key_pem = f.read()
     private_key = load_pem_private_key(key_pem, password=None)
 
-    # Load or find cert
-    cert_der = None
-    if args.cert:
-        with open(args.cert, 'rb') as f:
-            cert_der = f.read()
-    else:
-        # Try to find cert alongside key
-        key_dir = os.path.dirname(args.key) or '.'
-        for name in ['signing_cert.der', 'signing_cert.pem']:
-            cp = os.path.join(key_dir, name)
-            if os.path.isfile(cp):
-                with open(cp, 'rb') as f:
-                    cert_data = f.read()
-                if name.endswith('.der'):
-                    cert_der = cert_data
-                else:
-                    # PEM → DER
-                    cert_obj = _x509.load_pem_x509_certificate(cert_data)
-                    cert_der = cert_obj.public_bytes(Encoding.DER)
-                _status("OK", f"Found certificate: {cp}")
-                break
-
-    if cert_der is None:
-        # Generate cert from key
-        _status("INFO", "No certificate found, generating from key...")
-        now = datetime.datetime.now(datetime.timezone.utc)
-        subject = issuer = Name([NameAttribute(NameOID.COMMON_NAME, "SD APCB Tool")])
-        cert = (CertificateBuilder()
-            .subject_name(subject).issuer_name(issuer)
-            .public_key(private_key.public_key())
-            .serial_number(_x509.random_serial_number())
-            .not_valid_before(now)
-            .not_valid_after(now + datetime.timedelta(days=3650))
-            .sign(private_key, _hashes.SHA256()))
-        cert_der = cert.public_bytes(Encoding.DER)
-        _status("OK", "Certificate generated.")
+    # The certificate must be the one the firmware was signed with. A new one
+    # would not match, so never generate it here.
+    key_dir = os.path.dirname(args.key) or '.'
+    cert_path = args.cert or next(
+        (p for p in (os.path.join(key_dir, n) for n in ('signing_cert.der', 'signing_cert.esl'))
+         if os.path.isfile(p)), None)
+    if not cert_path or not os.path.isfile(cert_path):
+        _abort("Certificate not found. Copy signing_cert.der from the folder where\n"
+               "         sd_apcb_tool.py saved the signed .fd, next to the key file.")
+    try:
+        cert_der = load_cert_der(cert_path)
+        cert_public = _x509.load_der_x509_certificate(cert_der).public_key().public_numbers()
+    except (ValueError, AttributeError) as e:
+        _abort(f"Could not read certificate {cert_path}: {e}")
+    if cert_public != private_key.public_key().public_numbers():
+        _abort(f"{cert_path} does not belong to {args.key}.")
+    _status("OK", f"Certificate: {cert_path}")
 
     _status("OK", f"Key loaded: RSA-{private_key.key_size}")
 
@@ -705,15 +710,36 @@ def main():
 
     _status("OK", f"isflash.bin signed ({len(signed_isflash):,} bytes)")
 
-    # Write re-signed isflash.bin
-    with open(isflash_path, 'wb') as f:
-        f.write(signed_isflash)
+    # NVRAM first, then isflash.bin. If either fails, undo both so a reboot does
+    # not start a half-prepared update.
+    try:
+        _status("STEP", "Injecting SecureFlash NVRAM variables...")
+        inject_nvram(build_esl(cert_der))
+        with open(isflash_path, 'wb') as f:
+            f.write(signed_isflash)
+            f.flush()
+            os.fsync(f.fileno())
+        with open(isflash_path, 'rb') as f:
+            if f.read() != signed_isflash:
+                raise OSError("isflash.bin does not read back correctly")
+    except (SystemExit, OSError) as e:
+        if isinstance(e, OSError):
+            _status("FAIL", f"Could not write isflash.bin: {e}")
+        _status("STEP", "Undoing changes...")
+        cleared = revert_nvram(quiet=True)
+        try:
+            with open(isflash_path, 'wb') as f:
+                f.write(isflash_data)
+            restored = True
+        except OSError as e2:
+            _status("FAIL", f"Could not restore isflash.bin: {e2}")
+            restored = False
+        if cleared and restored:
+            _status("OK", "Original isflash.bin restored and NVRAM variables removed.")
+        else:
+            _status("WARN", "Undo incomplete. Do not reboot until this is resolved.")
+        sys.exit(1)
     _status("OK", f"Re-signed isflash.bin written to {isflash_path}")
-
-    # Inject NVRAM variables
-    _status("STEP", "Injecting SecureFlash NVRAM variables...")
-    esl_blob = build_esl(cert_der)
-    inject_nvram(esl_blob)
 
     # Summary
     print()

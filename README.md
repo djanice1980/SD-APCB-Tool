@@ -10,14 +10,14 @@ Patches the APCB (AMD Platform Configuration Block) SPD entries in firmware to r
 - **Interactive CLI** -- DiskPart-style nested menus for per-entry SPD editing, module renaming, and screen patching
 - **Batch Mode** -- One-command patching with `--target` for scripting and automation
 - **Per-Entry Control** -- Select individual SPD entries to modify with custom capacity and module names
-- **Screen Patching** -- Replace EDID and version tag for aftermarket screens (DeckHD 1200p, DeckSight OLED)
+- **Screen Patching (experimental)** -- Replace EDID and version tag for aftermarket screens (DeckHD 1200p, DeckSight OLED)
 - **Restore** -- Revert a modified BIOS back to stock configuration
 - **Multi-device** -- Auto-detects Steam Deck, ROG Ally, and ROG Ally X from firmware contents
 - **All Chip Brands** -- Patches all SPD entries by default (Micron, Samsung, SK Hynix, etc.)
 - **DMI Backup & Restore** -- Export/import device identity (serial, UUID) for brick recovery
 - **Cross-platform** -- Works on Windows, Linux, macOS, and Steam Deck itself
 - **SPD Timing Editor** -- Per-entry editing of SPD timing bytes (tCK, tAA, tRCD, tRPab, tRPpb) with speed presets and raw hex fields
-- **Firmware Signing** -- PE Authenticode signing for Steam Deck `.fd` files, enabling flashing via h2offt with self-signed certificates (requires `cryptography` library)
+- **Firmware Signing (experimental)** -- PE Authenticode signing for Steam Deck `.fd` files (requires `cryptography` library). Flashing the result with h2offt is not confirmed to work, see [Firmware Signing](#firmware-signing-steam-deck)
 - **GUI** -- Two-column layout with per-entry checkboxes, capacity dropdowns, SPD timing editor, screen patch selector, DMI tools, and dark theme
 
 ## Quick Start
@@ -59,7 +59,7 @@ python sd_apcb_tool.py modify RC71L.342 RC71L_32GB.342 --target 32
 # ROG Ally X: Modify for 64GB
 python sd_apcb_tool.py modify RC72LA.312 RC72LA_64GB.312 --target 64
 
-# Steam Deck: Modify for 32GB + sign for h2offt flashing
+# Steam Deck: Modify and sign a .fd (experimental, see Firmware Signing)
 python sd_apcb_tool.py modify my_bios.fd my_bios_32GB.fd --target 32
 
 # Steam Deck: Modify + sign with existing key pair
@@ -259,13 +259,14 @@ APCB [Steam Deck] > apply
 
 ## Screen Replacement Patching
 
-The tool supports patching Steam Deck LCD firmware for aftermarket screen replacements. This is the same process the screen vendors use -- replacing the EDID (Extended Display Identification Data) block and tagging the `$BVDT$` version string.
+The tool supports patching Steam Deck LCD firmware for aftermarket screen replacements. It replaces the EDID (Extended Display Identification Data) block and tags the `$BVDT$` version string.
+
+**Screen patches are experimental.** I don't have a Steam Deck with either screen to test on. The patch does not change the panel's initialization sequence or the display bridge firmware. A user in [issue #48](https://github.com/djanice1980/SD-APCB-Tool/issues/48) reported that DeckSight needs more than an EDID change and that the screen stays uninitialized with this patch.
 
 ### How It Works
 
 1. **EDID Replacement** -- Locates the stock BOE EDID block (identified by manufacturer ID) and replaces it with the aftermarket screen's EDID. This tells the system the display resolution, timing, and capabilities.
 2. **Version Tag** -- Appends a tag (e.g. "DeckHD" or "DeckSight") to every `$BVDT$` version string in the firmware so you can identify a patched BIOS.
-3. **Same Process as Vendors** -- The patching process is identical to what the screen vendors do.
 
 ### Supported Screens
 
@@ -413,9 +414,9 @@ After patching, the APCB block checksum is recalculated to maintain validity.
 
 Firmware typically contains two identical APCB MEMG blocks (primary + backup). Both are patched.
 
-### h2offt signing via certificate injection
+### h2offt signing
 
-Steam Deck firmware files (`.fd`) are PE executables with Authenticode signatures verified by the Insyde h2offt flash tool. As of v2.0.0, the tool supports signing via CVE-2025-4275 (Hydroph0bia), which allows injecting a custom signing certificate into the `SecureFlashCertData` NVRAM variable on unpatched devices. This enables flashing modified firmware via h2offt without needing Insyde's QA private key. See the [Firmware Signing](#firmware-signing-steam-deck) section for details. For patched devices, use the SPI programmer method.
+Steam Deck firmware files (`.fd`) are PE executables with Authenticode signatures. Changing the file breaks the original signature. The tool can sign it again with a self-signed certificate, but the Steam Deck does not accept that certificate on its own. See [Firmware Signing](#firmware-signing-steam-deck).
 
 ## Flashing
 
@@ -431,9 +432,9 @@ python sd_apcb_tool.py modify dump.bin dump_32gb.bin --target 32
 flashrom -p ch341a_spi -w dump_32gb.bin
 ```
 
-### Steam Deck -- h2offt (signed .fd)
+### Steam Deck -- h2offt (signed .fd, experimental)
 
-A `.fd` input must be saved as `.fd`. The tool does not convert it to a raw SPI image. When saving as `.fd`, the tool automatically signs the firmware for h2offt flashing. Requires `cryptography` library and NVRAM certificate injection on the target device. See the full [Firmware Signing](#firmware-signing-steam-deck) walkthrough for step-by-step instructions.
+Not confirmed to work. See [Firmware Signing](#firmware-signing-steam-deck) before trying it. A `.fd` input must be saved as `.fd`, because the tool does not convert it to a raw SPI image.
 
 ### ROG Ally / Ally X -- SPI programmer
 
@@ -441,108 +442,59 @@ ROG Ally devices require an SPI programmer (CH341A + SOIC8 clip) to flash modifi
 
 ## Firmware Signing (Steam Deck)
 
-Steam Deck firmware (`.fd` files) uses PE Authenticode signing verified by the Insyde h2offt flash tool. The tool supports signing modified firmware via CVE-2025-4275 (Hydroph0bia), which allows injection of a custom signing certificate into the unprotected `SecureFlashCertData` NVRAM variable.
+**Signing is experimental, and flashing the signed `.fd` with h2offt is not confirmed to work. Use an SPI programmer to flash modified firmware.**
 
-### Prerequisites
+The tool can sign a modified `.fd` with a self-signed certificate. That is only one part of what the Steam Deck checks. In testing, the signed file passed h2offt's own check but failed the UEFI check on reboot, so the update was not applied.
 
-- `cryptography` Python library (`pip install cryptography`)
-- Root access on Steam Deck (Desktop Mode, Konsole)
-- Device must be vulnerable to CVE-2025-4275 (unpatched Insyde H2O firmware)
+### What a signed flash needs
 
-### Step 0: Check Vulnerability (one-time, on Steam Deck)
+The approach is based on CVE-2025-4275 (Hydroph0bia) and only applies to firmware that has not been patched against it (Insyde INSYDE-SA-2025002). All of these have to be in place, using the same certificate:
 
-Run the diagnostic script on the Steam Deck to confirm it is vulnerable:
+1. The firmware `.fd` signed with the custom certificate
+2. The certificate in the `SecureFlashCertData` NVRAM variable
+3. The `SecureFlashSetupMode` NVRAM variable set to 1
+4. `isflash.bin` on the EFI partition re-signed with the custom certificate
 
-```bash
-sudo python3 signing/secureflash_check.py
-```
+`sd_apcb_tool.py` and the GUI do the first one. `secureflash_resign.py` does the other three on the Steam Deck.
 
-Look for `VULNERABLE` in the summary. If it says `NOT VULNERABLE`, the firmware has been patched — use the SPI programmer method instead.
+**The full process has not been tested on hardware.** A failed flash can brick the device. Do not try it without an SPI programmer and a dump of your own chip to recover with.
 
-### Step 1: Modify + Sign (on any computer)
+The steps it was written for:
 
-Save the output as `.fd` to auto-enable signing:
+1. Create a signed `.fd` on a computer, as described below.
+2. Copy the `.fd`, `signing_key.pem`, `signing_cert.der` and `secureflash_resign.py` to one folder on the Steam Deck. The Steam Deck also needs the `cryptography` library.
+3. Stage the update with `sudo /usr/share/jupiter_bios_updater/h2offt F7G0112_32GB.fd -all`. If h2offt reboots by itself, the next step cannot run and the update should be rejected.
+4. Before rebooting, run `sudo python3 secureflash_resign.py --key signing_key.pem`. If any part fails, it undoes its changes and stops.
+5. Reboot.
+
+To remove the NVRAM variables afterward, run `sudo python3 secureflash_resign.py --revert`.
+
+A user in [issue #48](https://github.com/djanice1980/SD-APCB-Tool/issues/48) reported success on an LCD model with BIOS 121 by using other tools for the signing and packaging. I have not verified that method.
+
+### Creating a signed .fd
+
+Install the `cryptography` library (`pip install cryptography`), then save the output as `.fd`:
 
 ```bash
 python sd_apcb_tool.py modify F7G0112_sign.fd F7G0112_32GB.fd --target 32
 ```
 
-The tool automatically generates three output files:
-- `F7G0112_32GB.fd` — signed firmware (PE Authenticode + _IFLASH flags updated)
-- `signing_key.pem` — RSA-2048 private key (keep this for re-signing later)
-- `signing_cert.esl` — certificate in EFI_SIGNATURE_LIST format for NVRAM injection
+This writes four files:
+- `F7G0112_32GB.fd` -- modified and signed firmware
+- `signing_key.pem` -- RSA-2048 private key (keep this private)
+- `signing_cert.der` -- the certificate, needed by `secureflash_resign.py`
+- `signing_cert.esl` -- the same certificate in EFI_SIGNATURE_LIST format
 
-If `signing_key.pem` already exists in the output directory, you'll be asked whether to reuse it. Reusing the same key means the certificate already in NVRAM stays valid — no need to re-inject.
+If `signing_key.pem` already exists in the output directory, the tool asks whether to reuse it. You can also pass a key with `--signing-key`. A reused key keeps its certificate as long as `signing_cert.der` or `signing_cert.esl` is in the key's folder or the output folder.
 
-### Step 2: Transfer to Steam Deck
-
-Copy three files to the Steam Deck (USB drive, scp, etc.):
-- `F7G0112_32GB.fd` — signed firmware
-- `signing_cert.esl` — certificate for NVRAM injection
-- `signing/secureflash_flash.py` — guided flash utility
-
-The `signing_key.pem` stays on your computer (for re-signing later).
-
-### Step 3: Flash (on Steam Deck)
-
-Switch to Desktop Mode, open Konsole, navigate to the directory with your files, and run:
-
-```bash
-sudo python3 secureflash_flash.py
-```
-
-The utility auto-detects the `.fd` and `.esl` files in the current directory and guides you through:
-1. Pre-flight checks (root, efivarfs, h2offt, device detection)
-2. Certificate injection into NVRAM (if not already done)
-3. Firmware flashing via h2offt (with confirmation prompts)
-
-h2offt automatically reboots the system on a successful flash. The Steam Deck boots with modified firmware.
-
-### Cleanup (optional, after reboot)
-
-The signing certificate remains in NVRAM after flashing. To remove it:
-
-```bash
-sudo python3 secureflash_flash.py --revert
-```
-
-Or leave it — the certificate only means h2offt will accept firmware signed with your key, which is useful if you need to re-flash later.
-
-### Re-signing with an existing key
-
-If you kept `signing_key.pem`, you can re-sign without re-injecting the certificate. The tool auto-detects it in the output directory and asks to reuse:
-
-```bash
-python sd_apcb_tool.py modify new_bios.fd new_bios_mod.fd --target 32
-# → "Found existing signing_key.pem. Reuse this key? [Y/n]"
-```
-
-Or specify the key explicitly:
-
-```bash
-python sd_apcb_tool.py modify new_bios.fd new_bios_mod.fd --target 32 --signing-key /path/to/signing_key.pem
-```
-
-Since the matching certificate is already in NVRAM, h2offt will accept the new firmware without repeating the certificate injection step.
-
-### Signing tools
-
-The `signing/` directory contains standalone utilities (all run on Steam Deck):
-- `secureflash_flash.py` — **Guided flash utility.** Handles cert injection + h2offt flashing with interactive prompts. Also supports `--revert` to remove the injected cert.
-- `secureflash_check.py` — NVRAM vulnerability scanner. Checks if your device is vulnerable to CVE-2025-4275. Run this first.
-
-### Important notes
-
-- If your device has been patched against CVE-2025-4275 (Insyde INSYDE-SA-2025002), the NVRAM write in Step 3 will fail. Use the SPI programmer method instead.
-- Modifying a raw `.bin` SPI dump and writing it with a programmer does not require signing and works on all devices regardless of patch status.
-- The signing process is experimental. The NVRAM vulnerability and signing code have been validated individually, but full end-to-end h2offt flashing should be tested on your device before relying on this method.
+If the `cryptography` library is missing, the tool prints a warning and saves the `.fd` unsigned.
 
 ## Supported Devices & Firmware
 
 | Device | Firmware | RAM Targets | Screen Patches | Flash Method | Status |
 |--------|----------|-------------|----------------|--------------|--------|
-| Steam Deck LCD | F7A0110, F7A0113, F7A0131 | 16/32GB | DeckHD, DeckSight | SPI / h2offt (signed) | Tested |
-| Steam Deck OLED | F7G0005, F7G0112 | 16/32GB | -- | SPI / h2offt (signed) | Tested |
+| Steam Deck LCD | F7A0110, F7A0113, F7A0131 | 16/32GB | DeckHD, DeckSight (experimental) | SPI programmer | Tested |
+| Steam Deck OLED | F7G0005, F7G0112 | 16/32GB | -- | SPI programmer | Tested |
 | ROG Ally | RC71L series | 16/32/64GB | -- | SPI programmer | Tested |
 | ROG Ally X | RC72LA series | 16/32/64GB | -- | SPI programmer | Tested |
 
@@ -606,7 +558,7 @@ Commands:
 ### DMI Import Options
 
 ```
-  bios_in              Input BIOS/firmware file (clean image)
+  bios_in              Input raw SPI image (.bin, not a .fd)
   bios_out             Output BIOS file with DMI data restored
   dmi_json             DMI JSON file (from dmi-export)
   --device TYPE        Force device type: auto, steam_deck, rog_ally, rog_ally_x
@@ -638,9 +590,7 @@ The GUI (`sd_apcb_gui.py`) provides the same capabilities as the CLI with a grap
 ```
 sd_apcb_tool.py                 -- CLI tool (analysis, modification, signing, interactive editor)
 sd_apcb_gui.py                  -- GUI application (same engine, graphical interface)
-signing/secureflash_flash.py    -- Guided flash utility (cert injection + h2offt, runs on Steam Deck)
-signing/secureflash_check.py    -- NVRAM vulnerability scanner (CVE-2025-4275)
-signing/README.md               -- Signing & flash tools documentation
+secureflash_resign.py           -- isflash.bin re-signing and NVRAM setup, runs on Steam Deck (experimental)
 README.md                       -- This file
 CHANGELOG.md                    -- Version history
 ```
@@ -670,7 +620,7 @@ This is why all Steam Deck firmware ships with identical SPD timing bytes (tCK=0
 Screen replacement patching modifies two things in the firmware:
 
 - **EDID Block** -- The 128-byte Extended Display Identification Data block is located by scanning for the stock BOE manufacturer ID. It's replaced with the aftermarket screen's EDID, which defines resolution, timing, and display capabilities.
-- **$BVDT$ Version Strings** -- Every `$BVDT$` string in the firmware gets appended with a tag (e.g. "DeckHD") so a patched BIOS is identifiable. This is the same tagging approach used by the screen vendors themselves.
+- **$BVDT$ Version Strings** -- Every `$BVDT$` string in the firmware gets appended with a tag (e.g. "DeckHD") so a patched BIOS is identifiable.
 
 ## Safety
 
