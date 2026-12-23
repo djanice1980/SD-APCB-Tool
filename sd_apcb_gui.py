@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-APCB Memory Mod Tool (GUI) v2.0.1
+APCB Memory Mod Tool (GUI) v2.0.2
 ===================================
 GUI for analyzing and modifying handheld device BIOS files
 to support 16GB/32GB/64GB memory configurations.
@@ -49,7 +49,7 @@ class MemoryTarget(IntEnum):
 
 
 APP_TITLE = "SD APCB Memory Mod Tool"
-APP_VERSION = "2.0.1"
+APP_VERSION = "2.0.2"
 
 # Steam Deck firmware filename prefixes for LCD vs OLED variant detection
 SD_LCD_PREFIX = 'F7A'     # Jupiter (LCD)
@@ -806,6 +806,41 @@ _IFLASH_BIOSCER_HASH_OFFSET = 0x18
 _IFLASH_BIOSCR2_CERT_OFFSET = 0x1F
 
 
+def _replace_bioscr2_cert(data, cert_off, win_cert):
+    """Replace the internal signature, which runs to the end of the last section.
+
+    The slot keeps its size and is zero-padded, like the stock files, so the
+    section never extends into the signature table appended after it. If the new
+    signature is larger than the slot, the section is grown to match.
+    `data` must already have the PE signature table stripped.
+    """
+    pe = struct.unpack_from('<I', data, 0x3C)[0]
+    opt = pe + 24
+    count = struct.unpack_from('<H', data, pe + 6)[0]
+    table = opt + struct.unpack_from('<H', data, pe + 20)[0]
+    section_align, file_align = struct.unpack_from('<II', data, opt + 32)
+
+    # Last section in the file
+    sec = max((table + 40 * i for i in range(count)),
+              key=lambda o: sum(struct.unpack_from('<II', data, o + 16)))
+    vsize, vaddr, raw_size, raw_ptr = struct.unpack_from('<IIII', data, sec + 8)
+    if not raw_ptr <= cert_off < raw_ptr + raw_size:
+        raise ValueError("Unexpected firmware layout: the internal signature is "
+                         "not in the last PE section")
+
+    end = max(len(data), raw_ptr + raw_size)
+    needed = cert_off + len(win_cert)
+    if needed > end:
+        end = needed + (-needed % file_align)
+        raw_size = end - raw_ptr
+        vsize = max(vsize, raw_size)
+        struct.pack_into('<IIII', data, sec + 8, vsize, vaddr, raw_size, raw_ptr)
+
+    data[cert_off:] = win_cert + bytes(end - needed)
+    image_end = vaddr + max(vsize, raw_size)
+    struct.pack_into('<I', data, opt + 56, image_end + (-image_end % section_align))
+
+
 def _find_iflash_structures(data):
     """Find _IFLASH_BIOSCER and _IFLASH_BIOSCR2 in firmware."""
     bioscer = data.find(_IFLASH_BIOSCER_MAGIC)
@@ -1010,7 +1045,6 @@ def sign_firmware(data_in: bytes, key_path: str = None, cert_path: str = None) -
         _update_iflash_flags(data)
 
         bioscr2_cert_off = bioscr2_off + _IFLASH_BIOSCR2_CERT_OFFSET
-        old_bioscr2_slot = len(data) - bioscr2_cert_off
 
         bioscr2_body = bytearray(data)
         struct.pack_into('<I', bioscr2_body, secdir_offset, 0)
@@ -1020,22 +1054,7 @@ def sign_firmware(data_in: bytes, key_path: str = None, cert_path: str = None) -
         bioscr2_pkcs7 = _build_pkcs7(bioscr2_hash, cert_der, key)
         bioscr2_wc = _build_win_certificate(bioscr2_pkcs7)
 
-        delta = len(bioscr2_wc) - old_bioscr2_slot
-        old_slot_end = bioscr2_cert_off + old_bioscr2_slot
-
-        if delta > 0:
-            data[bioscr2_cert_off:old_slot_end] = bioscr2_wc[:old_bioscr2_slot]
-            data[old_slot_end:old_slot_end] = bioscr2_wc[old_bioscr2_slot:]
-        elif delta < 0:
-            data[bioscr2_cert_off:bioscr2_cert_off + len(bioscr2_wc)] = bioscr2_wc
-            del data[bioscr2_cert_off + len(bioscr2_wc):old_slot_end]
-        else:
-            data[bioscr2_cert_off:old_slot_end] = bioscr2_wc
-
-        if delta != 0:
-            soi_offset = opt_start + 56
-            old_soi = struct.unpack_from('<I', data, soi_offset)[0]
-            struct.pack_into('<I', data, soi_offset, old_soi + delta)
+        _replace_bioscr2_cert(data, bioscr2_cert_off, bioscr2_wc)
 
     # Step 3: Clear header fields for PE hash computation
     struct.pack_into('<I', data, secdir_offset, 0)

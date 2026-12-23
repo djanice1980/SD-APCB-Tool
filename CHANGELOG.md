@@ -2,7 +2,7 @@
 
 All notable changes to the APCB Memory Mod Tool.
 
-## [Unreleased]
+## [2.0.2] - 2026-12-23
 
 ### Fixed
 - **DMI restore no longer accepts `.fd` files (issue #48)** -- `dmi-import` and the GUI's Import DMI took a `.fd` update package as the target, then said to write the result with an SPI programmer. The README recovery steps said the same. The result was still a `.fd` package, so writing it to the chip would brick the device. Both now require a raw SPI image, and the README steps are corrected.
@@ -11,11 +11,16 @@ All notable changes to the APCB Memory Mod Tool.
 - **`secureflash_resign.py` wrote invalid signatures** -- It hashed the wrong bytes, so the signature on `isflash.bin` could never verify. It now uses the same signing code as the main tool.
 - **One certificate is used throughout** -- The certificate was never saved, so reusing a key or running `secureflash_resign.py` created a new one that did not match the signed firmware. The tool now saves `signing_cert.der` and reuses it with its key. `secureflash_resign.py` stops if the certificate is missing or belongs to another key.
 - **`secureflash_resign.py` no longer leaves a half-finished setup** -- If an NVRAM or `isflash.bin` write fails, it undoes its changes and exits with an error. Before, it could report success without `SecureFlashSetupMode` being set. It also replaces NVRAM variables left from an earlier run.
+- **Signed `.fd` files no longer have an overlapping section** -- The new internal signature is smaller than the stock one, and the tool cut out the unused space without updating the section header. The last section then ran into the signature table. The space is now zero-padded like the stock file, and the section grows if a signature is larger.
 
 ### Changed
 - **Signing messages** -- The CLI and GUI no longer say a signed `.fd` is ready for h2offt once the `.esl` is copied into NVRAM. They now say this route is experimental and point to the README.
 - **README signing section rewritten (issue #46)** -- It pointed to `signing/` scripts that no longer exist and described h2offt flashing as working. It now says that route is experimental and unconfirmed, and lists what it needs.
 - **README screen patches marked experimental (issue #48)** -- Removed the claim that the patch is the same as what the screen vendors do.
+- Version bumped to 2.0.2 in all files
+
+### Known issue
+- **The internal signature (`_IFLASH_BIOSCR2`) in a signed `.fd` is not correct** -- Its hash covers bytes that the new signature then replaces, so it cannot be verified. The correct method is not known, and neither is whether h2offt checks it. This does not affect raw SPI dumps.
 
 ## [2.0.1] - 2026-12-17
 

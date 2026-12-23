@@ -87,7 +87,7 @@ When you enter interactive mode, you'll see a summary of the loaded firmware:
 
 ```
   ========================================================================
-    APCB Memory Configuration Tool v2.0.1 -- Interactive Mode
+    APCB Memory Configuration Tool v2.0.2 -- Interactive Mode
   ========================================================================
 
   Device:  Steam Deck (auto-detected)
@@ -443,6 +443,8 @@ ROG Ally devices require an SPI programmer (CH341A + SOIC8 clip) to flash modifi
 ## Firmware Signing (Steam Deck)
 
 **Signing is experimental, and flashing the signed `.fd` with h2offt is not confirmed to work. Use an SPI programmer to flash modified firmware.**
+
+Known issue: the internal Insyde signature (`_IFLASH_BIOSCR2`) in a signed `.fd` is not correct. I don't know whether h2offt checks it.
 
 The tool can sign a modified `.fd` with a self-signed certificate. That is only one part of what the Steam Deck checks. In testing, the signed file passed h2offt's own check but failed the UEFI check on reboot, so the update was not applied.
 
