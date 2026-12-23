@@ -314,12 +314,14 @@ When a Steam Deck is bricked and recovered with a clean BIOS image via SPI progr
 # Step 1: Export DMI from your SPI flash dump (works on bricked or working dumps)
 python sd_apcb_tool.py dmi-export my_spi_dump.bin my_dmi_backup.json
 
-# Step 2: Import DMI into a stock firmware file (.fd or .bin)
-python sd_apcb_tool.py dmi-import F7G0112_sign.fd restored.bin my_dmi_backup.json
+# Step 2: Import DMI into a clean raw SPI image (.bin, never a .fd)
+python sd_apcb_tool.py dmi-import clean_spi_image.bin restored.bin my_dmi_backup.json
 
 # Step 3: Flash the restored firmware via SPI programmer
 flashrom -p ch341a_spi -w restored.bin
 ```
+
+**Do not use a `.fd` file here.** A `.fd` is a firmware update package, not a raw image of the chip. Renaming it to `.bin` does not convert it, and writing it with an SPI programmer bricks the device. The tool refuses `.fd` files for DMI import. A raw image is the same size as the flash chip (16MB on the Steam Deck) and comes from reading a chip with a programmer.
 
 ### Preventive Backup (Before You Need It)
 
@@ -337,7 +339,7 @@ python sd_apcb_tool.py dmi-export my_backup.bin my_dmi_backup.json
 
 **Export:** Open your SPI flash dump → click **"Export DMI"** → save the JSON file safely
 
-**Import:** Open the target firmware (stock `.fd` or dump `.bin`) → click **"Import DMI"** → select the JSON → save the output
+**Import:** Open the target raw SPI image (`.bin`) → click **"Import DMI"** → select the JSON → save the output
 
 ### What Gets Restored
 
@@ -354,9 +356,7 @@ UEFI settings (boot order, Secure Boot state, etc.) are stored in NVRAM, which r
 | File Type | Export From | Import Into |
 |-----------|-----------|-------------|
 | Raw SPI dump (`.bin`, 16MB) | ✅ | ✅ |
-| Firmware update (`.fd`) | ❌ (no DMI data) | ✅ (blank $DMI store) |
-
-Stock `.fd` files ship with an empty `$DMI` store -- the tool writes your DMI data into it.
+| Firmware update (`.fd`) | ❌ (no DMI data) | ❌ (not a raw image) |
 
 ## Requirements
 
@@ -421,7 +421,7 @@ Steam Deck firmware files (`.fd`) are PE executables with Authenticode signature
 
 ### Steam Deck -- SPI programmer (CH341A)
 
-For raw `.bin` SPI dumps, use an SPI programmer:
+For raw `.bin` SPI dumps, use an SPI programmer. Never write a `.fd` file to the chip, even if it has been renamed to `.bin`:
 
 ```bash
 # Modify the BIOS
@@ -433,7 +433,7 @@ flashrom -p ch341a_spi -w dump_32gb.bin
 
 ### Steam Deck -- h2offt (signed .fd)
 
-When saving as `.fd`, the tool automatically signs the firmware for h2offt flashing. Requires `cryptography` library and NVRAM certificate injection on the target device. See the full [Firmware Signing](#firmware-signing-steam-deck) walkthrough for step-by-step instructions.
+A `.fd` input must be saved as `.fd`. The tool does not convert it to a raw SPI image. When saving as `.fd`, the tool automatically signs the firmware for h2offt flashing. Requires `cryptography` library and NVRAM certificate injection on the target device. See the full [Firmware Signing](#firmware-signing-steam-deck) walkthrough for step-by-step instructions.
 
 ### ROG Ally / Ally X -- SPI programmer
 
@@ -534,7 +534,7 @@ The `signing/` directory contains standalone utilities (all run on Steam Deck):
 ### Important notes
 
 - If your device has been patched against CVE-2025-4275 (Insyde INSYDE-SA-2025002), the NVRAM write in Step 3 will fail. Use the SPI programmer method instead.
-- The `.bin` output path (SPI programmer) does not require signing and works on all devices regardless of patch status.
+- Modifying a raw `.bin` SPI dump and writing it with a programmer does not require signing and works on all devices regardless of patch status.
 - The signing process is experimental. The NVRAM vulnerability and signing code have been validated individually, but full end-to-end h2offt flashing should be tested on your device before relying on this method.
 
 ## Supported Devices & Firmware

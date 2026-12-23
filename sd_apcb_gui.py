@@ -184,6 +184,20 @@ def _is_pe_firmware(data: bytes) -> bool:
     """Check if data starts with PE/MZ header (firmware update package, not raw SPI)."""
     return len(data) >= 2 and data[:2] == b'MZ'
 
+def _pe_output_error(data: bytes, output_path: str) -> Optional[str]:
+    """Return an error message if output_path is wrong for a .fd package, else None.
+
+    A .fd stays a PE update package after patching. Saved as .bin it looks like
+    a raw SPI image: writing it with a programmer, or wrapping it in a second
+    update package, bricks the device. See issue #48.
+    """
+    if not _is_pe_firmware(data) or output_path.lower().endswith('.fd'):
+        return None
+    return ("The input is a firmware update package (.fd), so the output must also be .fd.\n"
+            "This tool does not convert .fd files to raw SPI images. A .fd saved as .bin\n"
+            "bricks the device if it is written with a programmer.\n"
+            "To make a file for a programmer, start from a raw SPI dump of your own chip.")
+
 def detect_device(data: bytes) -> str:
     """Auto-detect device type from firmware contents."""
     has_memg_80, has_pspg_memg_c0, has_pspg_memg_c8 = False, False, False
@@ -1057,7 +1071,7 @@ def find_dmi_store(data: bytes, allow_empty: bool = False) -> Optional[Tuple[int
                     scan += rrl
                 candidates.append((idx, scan))
         pos = idx + 1
-    # Fallback: accept blank $DMI stores (stock .fd firmware files)
+    # Fallback: accept blank $DMI stores (clean images)
     if not candidates and allow_empty:
         pos = 0
         while pos < len(data) - 4:
@@ -1107,11 +1121,17 @@ def export_dmi(data: bytes) -> dict:
     return export
 
 def import_dmi(firmware_data: bytearray, dmi_json: dict) -> bytearray:
+    if _is_pe_firmware(firmware_data):
+        raise ValueError(
+            "The target is a firmware update package (.fd), not a raw SPI image.\n"
+            "DMI restore needs a raw image, because the result is written with an SPI\n"
+            "programmer. Writing a .fd to the chip bricks the device.\n"
+            "Use a raw SPI dump as the target.")
     result = find_dmi_store(bytes(firmware_data), allow_empty=True)
     if result is None:
         raise ValueError("No AMI $DMI store found in target firmware.\n"
             "The target file must contain a '$DMI' signature.\n"
-            "Supported: raw SPI dumps (.bin) and firmware update files (.fd)")
+            "Supported: raw SPI dumps (.bin)")
     ts, te = result; target_size = te - ts
     source_raw = bytes.fromhex(dmi_json['raw_store_hex'])
     # Find available space (including 0xFF padding after store)
@@ -1878,7 +1898,7 @@ class APCBToolGUI:
         else: suffix = '_custom'
         if _is_pe_firmware(self.loaded_data):
             dn = f"{sp.stem}{suffix}.fd"
-            ftypes = [("FD firmware (signed)", "*.fd"), ("BIN files (SPI)", "*.bin"), ("All files", "*.*")]
+            ftypes = [("FD firmware (signed)", "*.fd")]
         else:
             dn = f"{sp.stem}{suffix}.bin"
             ftypes = [("BIN files", "*.bin"), ("All files", "*.*")]
@@ -1886,6 +1906,8 @@ class APCBToolGUI:
             filetypes=ftypes)
         if not op: return
         if os.path.abspath(op) == os.path.abspath(self.loaded_file): messagebox.showerror("Error","Cannot overwrite input."); return
+        output_error = _pe_output_error(self.loaded_data, op)
+        if output_error: messagebox.showerror("Wrong File Type", output_error); return
         self._log_clear()
         # Build summary of per-entry changes
         has_custom = any(m.get('target_gb') is None for m in entry_mods)
@@ -2057,6 +2079,11 @@ class APCBToolGUI:
     def _import_dmi(self):
         """Import DMI/SMBIOS data from JSON into loaded firmware."""
         if not self.loaded_data or not self.loaded_file: return
+        if _is_pe_firmware(self.loaded_data):
+            messagebox.showerror("DMI Import",
+                "The loaded file is a firmware update package (.fd), not a raw SPI image.\n\n"
+                "DMI restore needs a raw SPI dump, because the result is written with an SPI "
+                "programmer. Writing a .fd to the chip bricks the device."); return
         # Open DMI JSON
         json_path = filedialog.askopenfilename(title="Open DMI JSON File",
             filetypes=[("JSON files","*.json"),("All files","*.*")])
@@ -2078,7 +2105,7 @@ class APCBToolGUI:
         default_name = f"{sp.stem}_dmi_restored.bin"
         op = filedialog.asksaveasfilename(title="Save Firmware with DMI Restored",
             initialfile=default_name, initialdir=str(sp.parent),
-            filetypes=[("BIN files","*.bin"),("BIOS Files","*.fd *.rom"),("All files","*.*")])
+            filetypes=[("BIN files","*.bin"),("ROM files","*.rom"),("All files","*.*")])
         if not op: return
         if os.path.abspath(op) == os.path.abspath(self.loaded_file):
             messagebox.showerror("Error", "Cannot overwrite input file."); return

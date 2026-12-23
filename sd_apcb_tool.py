@@ -34,6 +34,8 @@ Usage:
 """
 
 import argparse
+import datetime
+import hashlib
 import struct
 import sys
 import os
@@ -427,6 +429,21 @@ def verify_apcb_checksum(block_data: bytes) -> bool:
 def _is_pe_firmware(data: bytes) -> bool:
     """Check if data starts with PE/MZ header (firmware update package, not raw SPI)."""
     return len(data) >= 2 and data[:2] == b'MZ'
+
+
+def _pe_output_error(data: bytes, output_path: str) -> Optional[str]:
+    """Return an error message if output_path is wrong for a .fd package, else None.
+
+    A .fd stays a PE update package after patching. Saved as .bin it looks like
+    a raw SPI image: writing it with a programmer, or wrapping it in a second
+    update package, bricks the device. See issue #48.
+    """
+    if not _is_pe_firmware(data) or output_path.lower().endswith('.fd'):
+        return None
+    return ("The input is a firmware update package (.fd), so the output must also be .fd.\n"
+            "This tool does not convert .fd files to raw SPI images. A .fd saved as .bin\n"
+            "bricks the device if it is written with a programmer.\n"
+            "To make a file for a programmer, start from a raw SPI dump of your own chip.")
 
 
 def detect_device(data: bytes) -> str:
@@ -948,8 +965,8 @@ def find_dmi_store(data: bytes, allow_empty: bool = False) -> Optional[Tuple[int
     Args:
         data: Firmware data to scan
         allow_empty: If True, accept blank $DMI stores (all 0xFF after magic).
-            Used by import_dmi() to write into stock firmware files (.fd) that
-            ship with an empty $DMI store.
+            Used by import_dmi() to write into clean images that have an
+            empty $DMI store.
 
     Returns:
         Tuple of (store_start, store_end) or None if not found.
@@ -983,7 +1000,7 @@ def find_dmi_store(data: bytes, allow_empty: bool = False) -> Optional[Tuple[int
                 candidates.append((idx, scan))
         pos = idx + 1
 
-    # Fallback: accept blank $DMI stores (stock .fd firmware files)
+    # Fallback: accept blank $DMI stores (clean images)
     # These have $DMI magic followed by all 0xFF -- no records yet
     if not candidates and allow_empty:
         pos = 0
@@ -1132,14 +1149,22 @@ def import_dmi(firmware_data: bytearray, dmi_json: dict) -> List[Tuple[int, str]
         List of (offset, description) patches applied
 
     Raises:
-        ValueError: If $DMI store not found or sizes incompatible
+        ValueError: If the target is a .fd package, the $DMI store is not found,
+            or sizes are incompatible
     """
+    if _is_pe_firmware(firmware_data):
+        raise ValueError(
+            "The target is a firmware update package (.fd), not a raw SPI image.\n"
+            "DMI restore needs a raw image, because the result is written with an SPI\n"
+            "programmer. Writing a .fd to the chip bricks the device.\n"
+            "Use a raw SPI dump as the target.")
+
     target_result = find_dmi_store(bytes(firmware_data), allow_empty=True)
     if target_result is None:
         raise ValueError(
             "No AMI $DMI store found in target firmware.\n"
             "The target file must contain a '$DMI' signature.\n"
-            "Supported: raw SPI flash dumps (.bin) and firmware update files (.fd)")
+            "Supported: raw SPI flash dumps (.bin)")
 
     target_start, target_end = target_result
     target_size = target_end - target_start
@@ -1821,6 +1846,11 @@ def modify_bios(input_path: str, output_path: str, target_gb: int,
     # Read input file
     with open(input_path, 'rb') as f:
         data = bytearray(f.read())
+
+    output_error = _pe_output_error(data, output_path)
+    if output_error:
+        print("\n  ERROR: " + output_error.replace('\n', '\n  '))
+        sys.exit(1)
 
     # Device detection
     if device == 'auto':
@@ -2826,6 +2856,11 @@ def interactive_modify(input_path: str, output_path: str, device: str = 'auto',
     with open(input_path, 'rb') as f:
         data = bytearray(f.read())
 
+    output_error = _pe_output_error(data, output_path)
+    if output_error:
+        print(f"\n  {c.ERR}ERROR: " + output_error.replace('\n', '\n  ') + c.RESET)
+        sys.exit(1)
+
     if device == 'auto':
         device = detect_device(bytes(data))
     device_profile = DEVICE_PROFILES.get(device)
@@ -2984,7 +3019,7 @@ Supported devices:
     # DMI import command
     dmi_import_parser = subparsers.add_parser('dmi-import',
         help='Import DMI/SMBIOS data from JSON into firmware (for brick recovery)')
-    dmi_import_parser.add_argument('bios_in', help='Input BIOS/firmware file (clean image)')
+    dmi_import_parser.add_argument('bios_in', help='Input raw SPI image (.bin, not a .fd update package)')
     dmi_import_parser.add_argument('bios_out', help='Output BIOS file with DMI data restored')
     dmi_import_parser.add_argument('dmi_json', help='DMI JSON file (from dmi-export)')
     dmi_import_parser.add_argument('--device', choices=['auto', 'steam_deck', 'rog_ally', 'rog_ally_x'],

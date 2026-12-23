@@ -2,6 +2,13 @@
 
 All notable changes to the APCB Memory Mod Tool.
 
+## [Unreleased]
+
+### Fixed
+- **DMI restore no longer accepts `.fd` files (issue #48)** -- `dmi-import` and the GUI's Import DMI took a `.fd` update package as the target, then said to write the result with an SPI programmer. The README recovery steps said the same. The result was still a `.fd` package, so writing it to the chip would brick the device. Both now require a raw SPI image, and the README steps are corrected.
+- **A `.fd` input can no longer be saved as `.bin` (issue #48)** -- The CLI and GUI now refuse any output name that does not end in `.fd` when the input is a `.fd` package. The GUI save dialog no longer offers "BIN files (SPI)" for these files.
+- **CLI signing no longer crashes** -- `sd_apcb_tool.py` was missing the `datetime` and `hashlib` imports since signing was restored in 2.0.0, so saving a `.fd` from the CLI stopped with a `NameError` before writing the file.
+
 ## [2.0.1] - 2026-12-17
 
 ### Fixed
