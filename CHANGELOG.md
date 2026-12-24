@@ -2,6 +2,29 @@
 
 All notable changes to the APCB Memory Mod Tool.
 
+## [2.1.0] - 2026-12-23
+
+### Added
+- **Custom boot logo (experimental)** -- `--logo`, the interactive `LOGO` command and a GUI button replace the Steam Deck boot logo with a PNG. The README lists the size limits. The GUI shows a preview. It is untested on hardware.
+- **Power limits up to 50 W (experimental)** -- `--raise-power-limit`, the interactive `POWER` command and a GUI checkbox raise the maximum for the Fast and Slow PPT limits in the Steam Deck BIOS menu from 15 W to 50 W. The default stays at 15 W. It also resets the default to 15 W in BIOS files where it was raised to 50 W. AMD's separate sustained limit is not changed. It is untested on hardware.
+- **BIOS menu warnings in the GUI** -- A "BIOS Menu Warnings" window explains what Secure Boot, AMD PBS and AMD CBS can do.
+- **README notes on the hidden BIOS menus** -- What Secure Boot, AMD PBS and AMD CBS hold, and how they are hidden. The tool does not change them.
+
+### Fixed
+- **ROG Ally files made from an ASUS download could brick the device** -- These downloads start with a 2,048-byte update header. The tool kept it, but said the file was ready for an SPI programmer, and the README used such a file as its example. Written to the chip, everything is shifted and the Ally does not start. The header is now left out, so the saved file is a raw chip image. Files made by 2.0.2 or earlier can be opened and saved again to repair them. Dumps read from a chip were not affected.
+- **ROG Ally restore now puts back ASUS's settings** -- `--target 16` set every chip entry to the 16 GB values, but ASUS uses other values for some chips, including a 24 GB one on the Ally X. It now restores ASUS's value for each chip, and stops if it does not know a chip. The GUI option is called "ASUS Restore", and interactive mode has a `RESTORE` command.
+- **The inner signatures in a signed `.fd` are now correct** -- This was the known issue in 2.0.2. A Steam Deck `.fd` contains a second signed program, and what looked like a BIOSCR2 signature is that program's own Authenticode signature. The tool now signs the BIOS image (BIOSCER), then the inner program, then the `.fd` itself. The method reproduces a stock Valve `.fd` byte for byte when given Valve's signatures. Whether a Steam Deck accepts the result is still untested.
+- **The size of the inner program is no longer changed** -- The tool treated size fields in the IFLASH records as flags, which made the inner program 48 bytes too long.
+- **A signing key of the wrong size gives a clear error** -- The BIOSCER record holds an RSA-2048 signature, so other key sizes are refused and no file is written.
+- **DeckHD and DeckSight patches rebuilt (issue #48)** -- The old patch changed the embedded controller firmware without updating its checksum, left out the panel startup commands and timing, replaced an EDID it should not have, and erased the `$CHACHANI` marker next to the version string. The new patch makes the same controller changes as DeckSight r04 and a published DeckHD build, and on F7A0133 it checks that the result matches them exactly. It is still untested on hardware.
+
+### Changed
+- **Screen patches need a stock BIOS from F7A0108 to F7A0133** -- Other or already modified controller firmware is refused, and no file is written.
+- **The GUI fits small screens** -- The left column no longer cuts off its buttons, the main buttons stay visible in a small window, and the window opens taller on a Steam Deck's 1280x800 screen.
+- **The DeckSight version tag is now ` DS`** -- This matches DeckSight's own firmware.
+
+Files made with 2.0.2 or earlier that are signed or have a screen patch should be made again from the original BIOS.
+
 ## [2.0.2] - 2026-12-23
 
 ### Fixed

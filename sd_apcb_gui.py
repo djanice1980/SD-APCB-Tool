@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-APCB Memory Mod Tool (GUI) v2.0.2
+APCB Memory Mod Tool (GUI) v2.1.0
 ===================================
 GUI for analyzing and modifying handheld device BIOS files
 to support 16GB/32GB/64GB memory configurations.
@@ -17,7 +17,7 @@ Requirements:
 Usage: python sd_apcb_gui.py
 """
 
-import os, sys, struct, hashlib, datetime
+import os, sys, re, struct, hashlib, datetime, lzma, zlib, base64
 from dataclasses import dataclass, field
 from enum import Enum, IntEnum
 from typing import List, Optional, Tuple, Dict
@@ -49,7 +49,7 @@ class MemoryTarget(IntEnum):
 
 
 APP_TITLE = "SD APCB Memory Mod Tool"
-APP_VERSION = "2.0.2"
+APP_VERSION = "2.1.0"
 
 # Steam Deck firmware filename prefixes for LCD vs OLED variant detection
 SD_LCD_PREFIX = 'F7A'     # Jupiter (LCD)
@@ -134,44 +134,111 @@ MODULE_PREFIX_LABELS = [label for _, label in MODULE_NAME_PREFIXES]
 MODULE_PREFIX_MAP = {label: prefix for prefix, label in MODULE_NAME_PREFIXES}
 MODULE_LABEL_MAP = {prefix: label for prefix, label in MODULE_NAME_PREFIXES}
 
-# Screen replacement EDID data and profiles (Steam Deck LCD only)
-EDID_MAGIC = bytes([0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00])
+# Screen replacement data (Steam Deck LCD, BIOS F7A0108 to F7A0133)
+#
+# The panel settings are in the embedded controller (EC) firmware. The BIOS
+# image holds two copies. Offsets below are relative to the start of a copy.
 BVDT_MAGIC = b'$BVDT$'
+EC_COPIES = (0x00000, 0x40000)
+EC_CODE = (0x02000, 0x1F7FE)        # Range covered by the EC checksum
+EC_CHECKSUM = 0x1F7FE               # u16 big-endian, sum of the bytes in EC_CODE
+EC_PANEL_INIT = 0x06E55             # 5-byte records: register, u32 value
+# Valve's stock EC versions, by SHA-256 of EC_CODE plus its checksum. The screen
+# data is identical in all of them. These three bytes in the code move:
+# (BIOS version, display type, EDID address, EDID length limit)
+EC_STOCK = {
+    '62be9742fbf75582e413b5828337a5aa466223acd6083fd231cc4b587b628348':
+        ('F7A0108', 0x0F09F, 0x0F129, 0x0F159),
+    '5a2852f183a31918abe553c0bf6fdd3849362d3e4cff8d02108fc551110b298b':
+        ('F7A0110', 0x0F10F, 0x0F199, 0x0F1C9),
+    'c50f56e7109a68d944b301ba36582bdd86fb20f018c577075afcb76e8cac6857':
+        ('F7A0113', 0x0F146, 0x0F1F1, 0x0F221),
+    '5e3ec8ff3d59af5c152867d79436a6c844546eecd00c7aebd8d0ff8526962fd8':
+        ('F7A0115', 0x0F1AA, 0x0F255, 0x0F285),
+    '4a605f688afe23977bcbf008b5a11d34e75e722520f5fd597bfde5b0630f2523':
+        ('F7A0116', 0x0F1E1, 0x0F28C, 0x0F2BC),
+    '9be1dd9f1938534e3a68006012dd4480043c8b98e80f35d602a0a29b870c5d2c':
+        ('F7A0119', 0x0F20F, 0x0F2BA, 0x0F2EA),
+    'a917b0a10563aaa46e6f028b811d46e2a00d9eba3482c34fd64142662502daa0':
+        ('F7A0120', 0x0F20F, 0x0F2BA, 0x0F2EA),
+    '16f94eb058458d0ba9b63e9c8f7466316ff06d3674c5b61017ce70b3c7bb5451':
+        ('F7A0121', 0x0F287, 0x0F332, 0x0F362),
+    '433aa6cb4956392197eee2fe39d8eefe6cff8b0ca078315cd8b8184f23de732b':
+        ('F7A0131', 0x0F2BC, 0x0F367, 0x0F397),
+    '73793df93cb95234bb14fec96315b43d7cf60a4f4cc80b73c1562f96c519b34e':
+        ('F7A0133', 0x0F2D2, 0x0F37D, 0x0F3AD),
+}
+
+# ec_patches: bytes written to both copies
+# ec_panel_init: panel startup records. The vendors store the values big-endian
+#     in the first copy and little-endian in the second, so this does too.
+# ec_code: display type, EDID address and EDID length limit (None = keep)
+# ec_sha256: expected result for each F7A0133 copy, from the vendor's firmware
 SCREEN_PROFILES = {
     'deckhd': {
         'name': 'DeckHD 1200p',
         'description': 'IPS LCD, 1200x1920 @ 60Hz (16:10)',
         'version_tag': 'DeckHD',
-        'mfr_id': bytes([0x11, 0x04]),
-        'edid': bytes([
-            0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x11, 0x04, 0x01, 0x40, 0x01, 0x00, 0x00, 0x00,
-            0x02, 0x21, 0x01, 0x04, 0xA5, 0x0A, 0x0F, 0x78, 0xE2, 0xEE, 0x91, 0xA3, 0x54, 0x4C, 0x99, 0x26,
-            0x0F, 0x50, 0x54, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00,
-            0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0xB8, 0x3B, 0xB0, 0x64, 0x40, 0x80, 0x28, 0x70, 0x28, 0x14,
-            0x22, 0x04, 0x5F, 0x97, 0x00, 0x00, 0x00, 0x1E, 0x00, 0x00, 0x00, 0xFC, 0x00, 0x44, 0x65, 0x63,
-            0x6B, 0x48, 0x44, 0x2D, 0x31, 0x32, 0x30, 0x30, 0x70, 0x0A, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00,
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xD5,
-        ]),
+        'ec_patches': {
+            0x068ED: '11040140010000000221',  # EDID
+            0x068FD: 'E2EE91A3544C99260F5054',  # EDID
+            0x0691B: 'B83BB06440802870281422045F97',  # EDID
+            0x06932: '4465636B48442D31323030700A',  # EDID
+            0x06964: 'D510010F',  # end of EDID, link settings
+            0x069AF: 'B0A104A228',  # panel timing
+            0x069BB: '28A700A880A907AA12',  # panel timing
+            0x069CB: '14',  # panel timing
+        },
+        'ec_code': ('01', None, None),
+        'ec_panel_init': [
+            (0xAA, 0x000003E8), (0x6C, 0x00FF5115), (0x6C, 0x002C5315), (0x6C, 0x00005515),
+            (0x6C, 0x00001105), (0xAA, 0x00000050), (0x6C, 0x00002905), (0xAA, 0x00000014),
+            (0x6C, 0x00003515), (0xFF, 0x00000000),
+        ],
+        'ec_sha256': (
+            '7a7b9d4a765d44a06d048106769770d35f6c59652a4b0ff3ff896df858f0a957',
+            '20fd78dbe28719231119d144f475357f6ca3cd8fbd4a1ca5451d93d57bc96983',
+        ),
     },
     'decksight': {
         'name': 'DeckSight OLED',
         'description': 'AMOLED, 1080x1920 @ 60/80Hz (16:9)',
-        'version_tag': 'DeckSight',
-        'mfr_id': bytes([0x12, 0x6F]),
-        'edid': bytes([
-            0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x12, 0x6F, 0x01, 0x50, 0x01, 0x00, 0x00, 0x00,
-            0x01, 0x23, 0x01, 0x04, 0xA5, 0x09, 0x10, 0x78, 0x17, 0xB9, 0x74, 0xAE, 0x50, 0x3D, 0xB7, 0x23,
-            0x0B, 0x4F, 0x51, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
-            0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x66, 0x39, 0x38, 0xA0, 0x40, 0x80, 0x37, 0x70, 0x30, 0x20,
-            0x3A, 0x00, 0x5A, 0xA0, 0x00, 0x00, 0x00, 0x1E, 0x00, 0x00, 0x00, 0xFC, 0x00, 0x44, 0x65, 0x63,
-            0x6B, 0x53, 0x69, 0x67, 0x68, 0x74, 0x0A, 0x20, 0x20, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x44, 0x4D, 0x38, 0xA0,
-            0x40, 0x80, 0x4A, 0x70, 0x30, 0x20, 0x3A, 0x00, 0x5A, 0xA0, 0x00, 0x00, 0x00, 0x1E, 0x00, 0xDF,
-        ]),
+        'version_tag': 'DS',
+        'ec_patches': {
+            0x068ED: (
+                '126F01500100000001230104A509107817B974AE503DB7230B4F5100000001010101010101010101'
+                '010101010101EE37388C40802470200882005AA0'),  # EDID
+            0x06932: '4465636B5369676874',  # EDID
+            0x06942: '00',  # EDID
+            0x06954: '00',  # EDID
+            0x06963: '01E410010A100282110014',  # end of EDID, link settings
+            0x069AF: '38A104A288A300A401A500A618A700A880A907AA14AB00AC01AD00AE0FAF009D50B00CB144',  # panel timing
+            0x07DCF: '00',  # EDID with HDR data
+            0x07DD6: (
+                '00126F01500100000001230104A509107817B974AE503DB7230B4F51000000010101010101010101'
+                '01010101010101EE37388C40802470200882005AA00000001E000000FC004465636B53696768740A'
+                '20202000000000000000000000000000000000000000000000000000000000000000000000000001'
+                'E402030B00E60605016A6A0000000000000000000000000000000000000000000000000000000000'
+                '00000000000000000000000000000000000000000000000000000000000000000000000000000000'
+                '00000000000000000000000000000000000000000000000000000000000000000000000000000000'
+                '00000000000000002A'),  # EDID with HDR data
+        },
+        'ec_code': ('01', '7DCF', 'FF'),
+        'ec_panel_init': [
+            (0x70, 0x00A5A59C), (0x6C, 0x00000339), (0x6C, 0x00001105), (0xAA, 0x0000003C),
+            (0x6C, 0x00034815), (0x6C, 0x00695315), (0x70, 0x00000951), (0x70, 0x00000000),
+            (0x6C, 0x00000639), (0x6C, 0x00003405), (0x70, 0x00100044), (0x6C, 0x00000339),
+            (0x6C, 0x00003505), (0x6C, 0x00000107), (0x6C, 0x00000007), (0x70, 0x005A5AFD),
+            (0x6C, 0x00000339), (0x6C, 0x00029F15), (0x70, 0x003000ED), (0x6C, 0x00000339),
+            (0x6C, 0x00019F15), (0x70, 0x000010B4), (0x70, 0x00001003), (0x6C, 0x00000639),
+            (0x6C, 0x00002905), (0xFF, 0x00000000),
+        ],
+        'ec_sha256': (
+            '2be75ed37d2e106bb128a2b84824a725eec2c52978ad0902f4f7d7d15cd86a5e',
+            'eca59f5b6af7635378035db417543276d051e840ab4ab049d08f9c510110c5f4',
+        ),
     },
 }
-SCREEN_MFR_IDS = [p['mfr_id'] for p in SCREEN_PROFILES.values()]
 
 # Device profiles
 DEVICE_PROFILES = {
@@ -197,6 +264,58 @@ def _pe_output_error(data: bytes, output_path: str) -> Optional[str]:
             "This tool does not convert .fd files to raw SPI images. A .fd saved as .bin\n"
             "bricks the device if it is written with a programmer.\n"
             "To make a file for a programmer, start from a raw SPI dump of your own chip.")
+
+
+# An ASUS BIOS download is an update header followed by the chip image
+ASUS_CAPSULE_GUID = bytes.fromhex('8ba63c4a2377fb48803d578cc1fec44d')
+ASUS_HEADER_NOTE = (
+    "ASUS download: its update header is skipped. A modified file is saved without it,\n"
+    "as a raw chip image. It does not contain your device's serial number, so a dump of\n"
+    "your own chip is the safer starting point.")
+
+
+def _strip_asus_header(data: bytes) -> bytes:
+    """Return the chip image from an ASUS BIOS download, or `data` if it is not one.
+
+    Written to the chip with the header, everything is shifted by its size and the
+    device does not start. Raises ValueError if the layout is not the known one.
+    """
+    if data[:16] != ASUS_CAPSULE_GUID:
+        return data
+    header_size, _, total_size = struct.unpack_from('<III', data.ljust(28, b'\0'), 16)
+    image = data[header_size:]
+    # The AMD processor looks for this signature at 0x20000 in the chip
+    if (total_size != len(data) or len(image) & (len(image) - 1)
+            or image[0x20000:0x20004] != b'\xaa\x55\xaa\x55'):
+        raise ValueError("This ASUS BIOS file is damaged or has an unknown layout")
+    return image
+
+
+ALLY_DEVICES = ('rog_ally', 'rog_ally_x')
+# The capacity setting ASUS uses for each chip, from RC71L 342/343 and RC72LA 312/313.
+# It is not always the real capacity: MT62F1536M32D4DS is a 24 GB set.
+ALLY_STOCK_GB = {
+    'H58G56BK7BX068': 16,
+    'H58GE6AK8BX104': 32,
+    'K3KL8L80CM-MGCT': 16,
+    'K3LKBKB0BM-MGCP': 16,
+    'MT62F1536M32D4DS-026': 32,
+    'MT62F1G32D2DS-026 WT': 16,
+    'MT62F1G32D4DR-031 WT': 32,
+    'MT62F2G32D4DS-026 WT': 32,
+    'MT62F512M32D2DR-031': 16,
+    'MT62F768M32D2DS-026': 16,
+}
+
+
+def _ally_restore_error(entries, indices) -> Optional[str]:
+    """Return an error message if ASUS's setting is not known for every chip, else None."""
+    unknown = [f"[{i + 1}] {entries[i].module_name or '(no name)'}" for i in indices
+               if i < len(entries) and entries[i].module_name not in ALLY_STOCK_GB]
+    if not unknown:
+        return None
+    return ("ASUS's setting is not known for: " + ', '.join(unknown) + ".\n"
+            "To go back to stock, write your original BIOS backup to the chip instead.")
 
 def detect_device(data: bytes) -> str:
     """Auto-detect device type from firmware contents."""
@@ -430,7 +549,8 @@ def _resolve_chip_count(device_profile: Optional[dict], variant: str = 'unknown'
         return VARIANT_CHIP_COUNTS.get(variant, chip_count)
     return chip_count
 
-def modify_bios_data(data: bytearray, entry_modifications: List[Dict], modify_magic: bool = False) -> List[tuple]:
+def modify_bios_data(data: bytearray, entry_modifications: List[Dict], modify_magic: bool = False,
+                     restore: bool = False) -> List[tuple]:
     """Modify BIOS data with per-entry configurations.
 
     Args:
@@ -453,6 +573,7 @@ def modify_bios_data(data: bytearray, entry_modifications: List[Dict], modify_ma
     mod_by_idx = {m['index']: m for m in entry_modifications}
     # Determine magic byte from first modification's target (or default 32)
     first_target = entry_modifications[0].get('target_gb') or 32 if entry_modifications else 32
+    if restore: first_target = 16   # Restores the stock marker
     for block in [b for b in blocks if b.is_memg]:
         if not block.spd_entries: continue
         for idx, mod in mod_by_idx.items():
@@ -502,57 +623,511 @@ def modify_bios_data(data: bytearray, entry_modifications: List[Dict], modify_ma
 
 # ── Screen Replacement Patch ──
 
-def find_edid_blocks(data: bytes) -> list:
-    """Find all EDID blocks in firmware. Returns list of (offset, edid_bytes) tuples."""
-    blocks = []
-    pos = 0
-    while pos < len(data) - 128:
-        idx = data.find(EDID_MAGIC, pos)
-        if idx == -1: break
-        edid = data[idx:idx + 128]
-        if len(edid) == 128 and sum(edid) % 256 == 0:
-            blocks.append((idx, edid))
-        pos = idx + 1
-    return blocks
+def _find_bios_image(data) -> int:
+    """Return the offset of the 16 MB BIOS image in a raw dump or .fd package."""
+    if data[:2] != b'MZ':
+        return 0
+    pos = data.find(b'$_IFLASH_BIOSIMG')
+    while pos >= 0:
+        if pos + 24 <= len(data):
+            size = struct.unpack_from('<I', data, pos + 20)[0]
+            if size == 0x1000000 and pos + 24 + size <= len(data):
+                return pos + 24
+        pos = data.find(b'$_IFLASH_BIOSIMG', pos + 1)
+    raise ValueError("No BIOS image found in this .fd file")
 
-def patch_screen(data: bytearray, screen_key: str) -> List[tuple]:
-    """Apply screen replacement patches to Steam Deck LCD firmware.
-    Patches EDID blocks and appends version tag to $BVDT$ version strings.
-    Returns list of (offset, description) tuples for logging.
+
+def _ec_sha256(ec) -> str:
+    return hashlib.sha256(bytes(ec[EC_CODE[0]:EC_CHECKSUM + 2])).hexdigest()
+
+
+def patch_screen(data: bytearray, screen_key: str) -> List[Tuple[int, str]]:
+    """Patch Steam Deck LCD firmware for a replacement screen.
+
+    Changes the EC firmware (EDID, link settings, panel startup, checksum) and
+    adds the screen's tag to the version strings. Both EC copies must be Valve's
+    stock firmware. An F7A0133 result must also match the vendor's firmware.
+
+    `data` is only changed if everything succeeds. Returns (offset, description)
+    tuples, or an empty list if this screen's patch is already there. Raises
+    ValueError if the firmware is not supported.
     """
     profile = SCREEN_PROFILES[screen_key]
-    target_edid = profile['edid']
-    target_mfr_id = profile['mfr_id']
-    version_tag = profile['version_tag']
-    screen_name = profile['name']
+    name = profile['name']
+    base = _find_bios_image(data)
+    if len(data) < base + EC_COPIES[-1] + EC_CHECKSUM + 2:
+        raise ValueError("The file is too small to hold a Steam Deck BIOS image")
+
+    starts = [base + copy for copy in EC_COPIES]
+    current = tuple(_ec_sha256(data[s:s + 0x20000]) for s in starts)
+    if current == profile['ec_sha256']:
+        return []
+    if len(set(current)) != 1 or current[0] not in EC_STOCK:
+        raise ValueError(
+            "Screen patches need a stock Steam Deck LCD BIOS, F7A0108 to F7A0133.\n"
+            "The embedded controller firmware in this file is a different version,\n"
+            "or it was already modified. Start from an unmodified file.")
+    version, *code_offsets = EC_STOCK[current[0]]
+
+    out = bytearray(data)
     patches = []
-    # Replace stock EDID blocks with target screen EDID
-    for offset, edid in find_edid_blocks(bytes(data)):
-        if edid[8:10] == target_mfr_id: continue  # Already this screen
-        if any(edid[8:10] == mid for mid in SCREEN_MFR_IDS): continue  # Another known screen
-        h_cm, v_cm = edid[21], edid[22]
-        if not (5 <= h_cm <= 20 and 5 <= v_cm <= 25): continue  # Not a handheld panel
-        data[offset:offset + 128] = target_edid
-        patches.append((offset, f"EDID replaced with {screen_name}"))
-    # Append version tag to $BVDT$ version strings
-    pos = 0
-    while pos < len(data) - 64:
-        idx = data.find(BVDT_MAGIC, pos)
-        if idx == -1: break
-        ver_offset = idx + 0x0E
-        if ver_offset + 32 > len(data): pos = idx + 1; continue
-        ver_field = data[ver_offset:ver_offset + 32]
-        null_end = ver_field.find(0x00)
-        if null_end < 0: null_end = 32
-        current_ver = ver_field[:null_end].decode('ascii', errors='replace')
-        if version_tag not in current_ver:
-            new_ver = current_ver + ' ' + version_tag
-            new_bytes = new_ver.encode('ascii')[:32]
-            new_bytes = new_bytes + b'\x00' * (32 - len(new_bytes))
-            data[ver_offset:ver_offset + 32] = new_bytes
-            patches.append((ver_offset, f"Version: '{current_ver}' -> '{new_ver}'"))
-        pos = idx + 1
+    for index, start in enumerate(starts):
+        changes = list(profile['ec_patches'].items())
+        changes += [(offset, value) for offset, value
+                    in zip(code_offsets, profile['ec_code']) if value]
+        for offset, value in changes:
+            value = bytes.fromhex(value)
+            out[start + offset:start + offset + len(value)] = value
+        fmt = '>BI' if index == 0 else '<BI'
+        records = b''.join(struct.pack(fmt, reg, value)
+                           for reg, value in profile['ec_panel_init'])
+        out[start + EC_PANEL_INIT:start + EC_PANEL_INIT + len(records)] = records
+        checksum = sum(out[start + EC_CODE[0]:start + EC_CODE[1]]) & 0xFFFF
+        struct.pack_into('>H', out, start + EC_CHECKSUM, checksum)
+        if (version == 'F7A0133' and
+                _ec_sha256(out[start:start + 0x20000]) != profile['ec_sha256'][index]):
+            raise ValueError("Internal error: the patched controller firmware does "
+                             "not match the vendor's. Nothing was changed.")
+        patches.append((start, f"Controller firmware copy {index + 1} set up for {name}, "
+                               f"checksum 0x{checksum:04X}"))
+
+    # Version strings: use only the empty space right after the version
+    tag = b' ' + profile['version_tag'].encode('ascii')
+    prefix = BVDT_MAGIC + b'\x00\x00\x00$\x00\x00\x00$' + version.encode('ascii')
+    pos = out.find(prefix + b'\x00')
+    while pos >= 0:
+        end = pos + len(prefix)
+        if any(out[end:end + len(tag) + 1]):
+            raise ValueError("Unexpected data after the BIOS version string")
+        out[end:end + len(tag)] = tag
+        patches.append((end, f"Version string: '{version}' -> '{version}{tag.decode()}'"))
+        pos = out.find(prefix + b'\x00', end)
+
+    data[:] = out
     return patches
+
+
+# --- Boot Logo ---
+#
+# The logo is a PNG file inside the LZMA-compressed UEFI volume. Limits come from
+# firmware known to work: Valve's logos are 8-bit RGB and RGBA at 1280x720, and
+# DeckSight's is 8-bit RGBA at its full panel size, 1920x1080, in 71,735 bytes.
+
+LOGO_FILE_GUID = bytes.fromhex('3C32DAF0A443DB48AEFECB314F7F5F6E')
+LZMA_VOLUME_FILE_GUID = bytes.fromhex('C98ABC20D1940842AB285D673FD73486')
+LZMA_SECTION_GUID = bytes.fromhex('98584EEE143959429D6EDC7BD79403CF')
+LOGO_MAX_BYTES = 71735
+LOGO_MAX_SIZE = {None: (1280, 800), 'deckhd': (1920, 1200), 'decksight': (1920, 1080)}
+PNG_MAGIC = b'\x89PNG\r\n\x1a\n'
+
+
+def _png_chunk(kind: bytes, body: bytes) -> bytes:
+    return (struct.pack('>I', len(body)) + kind + body
+            + struct.pack('>I', zlib.crc32(kind + body)))
+
+
+def load_logo(path: str, screen_key: Optional[str] = None) -> bytes:
+    """Read and check a PNG boot logo. Returns it with only the image chunks.
+
+    Raises ValueError with a message for the user if it cannot be used.
+    """
+    with open(path, 'rb') as f:
+        png = f.read()
+    if png[:8] != PNG_MAGIC:
+        raise ValueError("The boot logo must be a PNG file")
+
+    chunks = []
+    pos = 8
+    while pos + 12 <= len(png):
+        length = struct.unpack_from('>I', png, pos)[0]
+        kind = png[pos + 4:pos + 8]
+        body = png[pos + 8:pos + 8 + length]
+        if (pos + 12 + length > len(png)
+                or struct.unpack_from('>I', png, pos + 8 + length)[0] != zlib.crc32(kind + body)):
+            raise ValueError("The boot logo PNG is damaged")
+        chunks.append((kind, body))
+        pos += 12 + length
+        if kind == b'IEND':
+            break
+    if (not chunks or chunks[0][0] != b'IHDR' or len(chunks[0][1]) != 13
+            or chunks[-1][0] != b'IEND'):
+        raise ValueError("The boot logo PNG is damaged")
+
+    width, height, depth, color, _, _, interlace = struct.unpack('>IIBBBBB', chunks[0][1])
+    if depth != 8 or color not in (2, 6) or interlace:
+        raise ValueError("The boot logo must be a 24-bit or 32-bit color PNG, not interlaced")
+    max_width, max_height = LOGO_MAX_SIZE[screen_key]
+    if not (0 < width <= max_width and 0 < height <= max_height):
+        raise ValueError(f"The boot logo is {width}x{height}. The largest size for this "
+                         f"screen is {max_width}x{max_height}")
+
+    row = 1 + width * (3 if color == 2 else 4)
+    try:
+        decoder = zlib.decompressobj()
+        pixels = decoder.decompress(b''.join(b for k, b in chunks if k == b'IDAT'),
+                                    row * height + 1)
+    except zlib.error:
+        raise ValueError("The boot logo PNG is damaged")
+    if len(pixels) != row * height or not decoder.eof or max(pixels[::row]) > 4:
+        raise ValueError("The boot logo PNG is damaged")
+
+    # Recompress as well as possible, and leave out text and color profile chunks
+    result = (PNG_MAGIC + _png_chunk(b'IHDR', chunks[0][1])
+              + _png_chunk(b'IDAT', zlib.compress(pixels, 9)) + _png_chunk(b'IEND', b''))
+    if len(result) > LOGO_MAX_BYTES:
+        raise ValueError(f"The boot logo is {len(result):,} bytes. The limit is "
+                         f"{LOGO_MAX_BYTES:,}. Use a simpler image, with fewer colors "
+                         "or more plain background")
+    return result
+
+
+def _pad_png(png: bytes, size: int) -> bytes:
+    """Grow a PNG to an exact size with a text chunk, which decoders skip."""
+    extra = size - len(png)
+    if extra == 0:
+        return png
+    body = b'Comment\x00' + b' ' * (extra - 20)
+    return png[:33] + _png_chunk(b'tEXt', body) + png[33:]
+
+
+def _u24(data, offset: int) -> int:
+    return int.from_bytes(data[offset:offset + 3], 'little')
+
+
+def _ffs_files(data, volume: int):
+    """Yield (offset, size) for each file in a UEFI firmware volume."""
+    length = struct.unpack_from('<Q', data, volume + 32)[0]
+    header, ext = struct.unpack_from('<H2xH', data, volume + 48)
+    pos = volume + header
+    if ext:
+        pos = volume + ext + struct.unpack_from('<I', data, volume + ext + 16)[0]
+    while True:
+        pos = volume + ((pos - volume + 7) & ~7)
+        if pos + 24 > volume + length or data[pos:pos + 24] == b'\xff' * 24:
+            return
+        size = _u24(data, pos + 20)
+        if data[pos + 19] & 1:
+            size = struct.unpack_from('<Q', data, pos + 24)[0]
+        if size < 24 or pos + size > volume + length:
+            raise ValueError("The UEFI volume in this BIOS is damaged")
+        yield pos, size
+        pos += size
+
+
+def _fix_ffs_header(data: bytearray, pos: int, size: int):
+    """Set a file's size and header checksum."""
+    data[pos + 20:pos + 23] = size.to_bytes(3, 'little')
+    data[pos + 16] = 0
+    data[pos + 16] = -(sum(data[pos:pos + 23]) - data[pos + 17]) & 0xFF
+
+
+def _lzma_unpack(stream: bytes) -> bytes:
+    """Decompress an LZMA stream that may be followed by padding."""
+    decoder = lzma.LZMADecompressor(lzma.FORMAT_ALONE)
+    try:
+        raw = decoder.decompress(stream)
+    except lzma.LZMAError:
+        raise ValueError("The compressed volume in this BIOS is damaged")
+    if not decoder.eof:
+        raise ValueError("The compressed volume in this BIOS is damaged")
+    return raw
+
+
+def _lzma_end_state(stream: bytes, raw: bytes) -> Tuple[int, int]:
+    """Follow an LZMA stream (lc=3, lp=0, pb=2) to the end of the known data.
+
+    Returns the number of bytes read and the range decoder's code value there.
+    """
+    size = len(raw)
+    stream += b'\x00' * 8
+    code = int.from_bytes(stream[1:5], 'big')
+    rng = 0xFFFFFFFF
+    pos = 5
+
+    def bit(probs, index):
+        nonlocal rng, code, pos
+        prob = probs[index]
+        bound = (rng >> 11) * prob
+        if code < bound:
+            rng = bound
+            probs[index] = prob + ((2048 - prob) >> 5)
+            result = 0
+        else:
+            rng -= bound
+            code -= bound
+            probs[index] = prob - (prob >> 5)
+            result = 1
+        if rng < 0x1000000:
+            rng <<= 8
+            code = code << 8 | stream[pos]
+            pos += 1
+        return result
+
+    def tree(probs, base, bits):
+        index = 1
+        for _ in range(bits):
+            index = index << 1 | bit(probs, base + index)
+        return index - (1 << bits)
+
+    def reverse_tree(probs, base, bits):
+        index = 1
+        value = 0
+        for shift in range(bits):
+            b = bit(probs, base + index)
+            index = index << 1 | b
+            value |= b << shift
+        return value
+
+    def match_length(coder, pos_state):
+        choice, low, mid, high = coder
+        if not bit(choice, 0):
+            return 2 + tree(low, pos_state << 3, 3)
+        if not bit(choice, 1):
+            return 10 + tree(mid, pos_state << 3, 3)
+        return 18 + tree(high, 0, 8)
+
+    literal = [1024] * (0x300 * 8)
+    is_match, is_rep0_long = [1024] * 192, [1024] * 192
+    is_rep, is_rep0, is_rep1, is_rep2 = ([1024] * 12 for _ in range(4))
+    slots, special, align = [1024] * 256, [1024] * 128, [1024] * 16
+    match_coder, rep_coder = (([1024] * 2, [1024] * 32, [1024] * 32, [1024] * 256)
+                              for _ in range(2))
+    state = rep0 = rep1 = rep2 = rep3 = done = 0
+
+    while done < size:
+        pos_state = done & 3
+        if not bit(is_match, state << 4 | pos_state):
+            base = 0x300 * (raw[done - 1] >> 5 if done else 0)
+            symbol = 0x100 | raw[done]
+            index = 1
+            matched = raw[done - rep0 - 1] if state >= 7 else -1
+            for shift in range(7, -1, -1):
+                offset = base + index
+                if matched >= 0:
+                    match_bit = matched >> shift & 1
+                    offset += 0x100 + (match_bit << 8)
+                b = bit(literal, offset)
+                index = index << 1 | b
+                if matched >= 0 and b != match_bit:
+                    matched = -1
+            if index != symbol:
+                raise ValueError("Internal error: could not compress the UEFI volume")
+            done += 1
+            state = 0 if state < 4 else state - 3 if state < 10 else state - 6
+            continue
+        if bit(is_rep, state):
+            if not bit(is_rep0, state):
+                if not bit(is_rep0_long, state << 4 | pos_state):
+                    state = 9 if state < 7 else 11
+                    done += 1
+                    continue
+            elif not bit(is_rep1, state):
+                rep0, rep1 = rep1, rep0
+            elif not bit(is_rep2, state):
+                rep0, rep1, rep2 = rep2, rep0, rep1
+            else:
+                rep0, rep1, rep2, rep3 = rep3, rep0, rep1, rep2
+            length = match_length(rep_coder, pos_state)
+            state = 8 if state < 7 else 11
+        else:
+            rep1, rep2, rep3 = rep0, rep1, rep2
+            length = match_length(match_coder, pos_state)
+            state = 7 if state < 7 else 10
+            slot = tree(slots, min(length - 2, 3) << 6, 6)
+            if slot < 4:
+                rep0 = slot
+            else:
+                bits = (slot >> 1) - 1
+                rep0 = (2 | slot & 1) << bits
+                if slot < 14:
+                    rep0 += reverse_tree(special, rep0 - slot, bits)
+                else:
+                    direct = 0
+                    for _ in range(bits - 4):
+                        rng >>= 1
+                        b = 0
+                        if code >= rng:
+                            code -= rng
+                            b = 1
+                        direct = direct << 1 | b
+                        if rng < 0x1000000:
+                            rng <<= 8
+                            code = code << 8 | stream[pos]
+                            pos += 1
+                    rep0 += (direct << 4) + reverse_tree(align, 0, 4)
+        done += length
+    if done != size:
+        raise ValueError("Internal error: could not compress the UEFI volume")
+    return pos, code
+
+
+def _lzma_pack(raw: bytes) -> bytes:
+    """Compress like the vendor's firmware: known size and no end marker.
+
+    Python's encoder always writes an end marker. Without one, the stream has to
+    end with the decoder's code value at zero, so subtract what is left of it.
+    """
+    filters = [{'id': lzma.FILTER_LZMA1, 'preset': 9, 'dict_size': 0x800000,
+                'lc': 3, 'lp': 0, 'pb': 2}]
+    packed = lzma.compress(raw, lzma.FORMAT_ALONE, filters=filters)
+    body = packed[13:]
+    used, code = _lzma_end_state(body, raw)
+    body = (int.from_bytes(body[:used], 'big') - code).to_bytes(used, 'big')
+    result = packed[:5] + struct.pack('<Q', len(raw)) + body
+    if _lzma_unpack(result) != raw:
+        raise ValueError("Internal error: could not compress the UEFI volume")
+    return result
+
+
+def _replace_logo_in_volume(raw: bytes, png: bytes) -> bytes:
+    """Replace the logo in the decompressed data. Returns the same object if equal."""
+    # Data starts with a raw section, then a volume image section (extended size)
+    first = (_u24(raw, 0) + 3) & ~3
+    if raw[3] != 0x19 or raw[first:first + 4] != b'\xff\xff\xff\x17':
+        raise ValueError("The UEFI volume in this BIOS has an unknown layout")
+    volume = first + 8
+    matches = [(pos, size) for pos, size in _ffs_files(raw, volume)
+               if raw[pos:pos + 16] == LOGO_FILE_GUID]
+    if len(matches) != 1:
+        raise ValueError("The boot logo was not found in this BIOS")
+    pos, size = matches[0]
+    if (_u24(raw, pos + 24) != size - 24 or raw[pos + 27] != 0x19
+            or raw[pos + 28:pos + 36] != PNG_MAGIC):
+        raise ValueError("The boot logo in this BIOS has an unknown format")
+
+    # Growing by whole 4 KB pages keeps the alignment of every file after the logo.
+    # The PNG padding chunk needs at least 20 bytes.
+    room = size - 28
+    grow = 0
+    while room + grow != len(png) and room + grow < len(png) + 20:
+        grow += 0x1000
+    new_size = size + grow
+    logo = bytearray(raw[pos:pos + 24]) + (new_size - 24).to_bytes(3, 'little') + b'\x19'
+    logo += _pad_png(png, room + grow)
+    _fix_ffs_header(logo, 0, new_size)
+    if raw[pos:pos + size] == logo:
+        return raw
+    out = bytearray(raw[:pos] + logo + raw[pos + size:])
+    if grow:
+        length, = struct.unpack_from('<Q', raw, volume + 32)
+        header, = struct.unpack_from('<H', raw, volume + 48)
+        blocks, block_size = struct.unpack_from('<II', raw, volume + 56)
+        if blocks * block_size != length or block_size != 0x1000:
+            raise ValueError("The UEFI volume in this BIOS has an unknown layout")
+        struct.pack_into('<I', out, first + 4, struct.unpack_from('<I', raw, first + 4)[0] + grow)
+        struct.pack_into('<Q', out, volume + 32, length + grow)
+        struct.pack_into('<I', out, volume + 56, blocks + grow // block_size)
+        struct.pack_into('<H', out, volume + 50, 0)
+        total = sum(struct.unpack_from(f'<{header // 2}H', out, volume))
+        struct.pack_into('<H', out, volume + 50, -total & 0xFFFF)
+
+    # Every other file must be unchanged
+    before = [raw[p:p + s] for p, s in _ffs_files(raw, volume) if p != pos]
+    after = [out[p:p + s] for p, s in _ffs_files(out, volume) if p != pos]
+    if before != after:
+        raise ValueError("Internal error: the logo change affected other files")
+    return bytes(out)
+
+
+def _edit_uefi_volumes(data: bytearray, edit, description: str) -> List[Tuple[int, str]]:
+    """Apply edit(raw) to every compressed UEFI volume in Steam Deck firmware.
+
+    `data` is only changed if everything succeeds. Returns (offset, description)
+    tuples, or an empty list if there was nothing to change. Raises ValueError if
+    the firmware is not supported.
+    """
+    base = _find_bios_image(data)
+    out = bytearray(data)
+    patches = []
+    done = {}
+    found = 0
+    pos = data.find(LZMA_VOLUME_FILE_GUID, base)
+    while pos >= 0:
+        volume = pos - 0x78
+        section = pos + 24
+        if (volume >= base and data[volume + 40:volume + 44] == b'_FVH'
+                and data[section + 3] == 0x02
+                and data[section + 4:section + 20] == LZMA_SECTION_GUID):
+            found += 1
+            size = _u24(data, pos + 20)
+            section_size = _u24(data, section)
+            start = section + struct.unpack_from('<H', data, section + 20)[0]
+            end = volume + struct.unpack_from('<Q', data, volume + 32)[0]
+            if section_size != size - 24 or any(b != 0xFF for b in data[pos + size:end]):
+                raise ValueError("The UEFI volume in this BIOS has an unknown layout")
+            stream = bytes(data[start:pos + size])
+            if stream not in done:
+                raw = _lzma_unpack(stream)
+                new = edit(raw)
+                done[stream] = None if new is raw else _lzma_pack(new)
+            packed = done[stream]
+            if packed is not None:
+                new_size = start - pos + len(packed)
+                if pos + new_size > end or new_size > 0xFFFFFF:
+                    raise ValueError("There is not enough room for this change")
+                out[start:end] = packed + b'\xff' * (end - start - len(packed))
+                out[section:section + 3] = (new_size - 24).to_bytes(3, 'little')
+                _fix_ffs_header(out, pos, new_size)
+                patches.append((pos, description))
+        pos = data.find(LZMA_VOLUME_FILE_GUID, pos + 1)
+    if not found:
+        raise ValueError("No Steam Deck UEFI volume was found in this BIOS")
+    data[:] = out
+    return patches
+
+
+def patch_logo(data: bytearray, png: bytes) -> List[Tuple[int, str]]:
+    """Replace the boot logo in Steam Deck firmware with a PNG from load_logo().
+
+    See _edit_uefi_volumes() for the return value and errors.
+    """
+    return _edit_uefi_volumes(data, lambda raw: _replace_logo_in_volume(raw, png),
+                              f"Boot logo replaced ({len(png):,} bytes)")
+
+
+# --- Power Limit ---
+
+POWER_LIMIT_STOCK = 15000       # mW, Valve's maximum and default
+POWER_LIMIT_MAX = 50000         # mW
+# The Fast and Slow PPT Limit questions in the setup menu: minimum 10,000 mW, then
+# the maximum, a step of 0, and the default value.
+POWER_LIMIT_QUESTION = re.compile(
+    rb'\x10\x12\x10\x27\x00\x00(?:\x98\x3a|\x50\xc3)\x00\x00\x00\x00\x00\x00'
+    rb'\x5b\x09\x00\x00\x02(?:\x98\x3a|\x50\xc3)\x00\x00')
+POWER_LIMIT_HELP = '10000mW ~ {}mW'
+
+
+def _raise_power_limit_in_volume(raw: bytes) -> bytes:
+    """Set the PPT limits to maximum 50 W, default 15 W. Returns the same object if equal."""
+    matches = [match.start() for match in POWER_LIMIT_QUESTION.finditer(raw)]
+    if len(matches) != 2:
+        raise ValueError("The power limit settings were not found in this BIOS")
+    volume = ((_u24(raw, 0) + 3) & ~3) + 8
+    owner = [(pos, size) for pos, size in _ffs_files(raw, volume)
+             if pos < matches[0] and matches[1] < pos + size]
+    # A file with its own data checksum would need that updated too
+    if len(owner) != 1 or raw[owner[0][0] + 19] & 0x40:
+        raise ValueError("The power limit settings in this BIOS have an unknown layout")
+
+    out = bytearray(raw)
+    for match in matches:
+        struct.pack_into('<I', out, match + 6, POWER_LIMIT_MAX)
+        struct.pack_into('<I', out, match + 19, POWER_LIMIT_STOCK)
+    pos, size = owner[0]
+    old, new = (POWER_LIMIT_HELP.format(limit).encode('utf-16-le')
+                for limit in (POWER_LIMIT_STOCK, POWER_LIMIT_MAX))
+    out[pos:pos + size] = out[pos:pos + size].replace(old, new)
+    return raw if out == raw else bytes(out)
+
+
+def patch_power_limit(data: bytearray) -> List[Tuple[int, str]]:
+    """Let the Fast and Slow PPT limits go up to 50 W. The default stays 15 W.
+
+    Also corrects BIOS files where the default was raised to 50 W.
+    See _edit_uefi_volumes() for the return value and errors.
+    """
+    return _edit_uefi_volumes(data, _raise_power_limit_in_volume,
+                              "Power limit: maximum 50 W, default 15 W")
 
 # ── PE Authenticode Signing (restored in v2.0.0 — CVE-2025-4275 SecureFlash injection) ──
 
@@ -796,90 +1371,135 @@ def _compute_authenticode_hash(data):
     return h.digest()
 
 
-# --- Insyde _IFLASH Structure Helpers ---
+# --- Insyde IFLASH Records ---
+#
+# A Steam Deck .fd is a signed PE that contains a second signed PE:
+#
+#   outer PE
+#     DRV_IMG record -> inner PE
+#                         BIOSIMG record: the BIOS image
+#                         INI_IMG record: flash settings
+#                         BIOSCER record: RSA signature of the BIOS image
+#                         BIOSCR2 record: empty
+#                         Authenticode signature of the inner PE
+#     Authenticode signature of the outer PE
+#
+# Record header (24 bytes): "$_IFLASH_" + 7-byte tag, u32 total size,
+# u32 payload size. Records start on 32-byte boundaries of their PE.
 
-_IFLASH_BIOSCER_MAGIC = b'_IFLASH_BIOSCER'
-_IFLASH_BIOSCR2_MAGIC = b'_IFLASH_BIOSCR2'
-_IFLASH_FLAGS_OFFSET = 0x0F
-_IFLASH_DRV_FLAGS2_OFFSET = 0x13
-_IFLASH_BIOSCER_HASH_OFFSET = 0x18
-_IFLASH_BIOSCR2_CERT_OFFSET = 0x1F
+_IFLASH_PREFIX = b'$_IFLASH_'
+_IFLASH_HEADER_SIZE = 24
+_IFLASH_ALIGN = 32
 
 
-def _replace_bioscr2_cert(data, cert_off, win_cert):
-    """Replace the internal signature, which runs to the end of the last section.
+def _find_iflash_record(pe_data, tag):
+    """Return (header offset, payload size) of the only record with this tag."""
+    found = []
+    pos = pe_data.find(_IFLASH_PREFIX + tag)
+    while pos >= 0:
+        if pos % _IFLASH_ALIGN == 0 and pos + _IFLASH_HEADER_SIZE <= len(pe_data):
+            found.append((pos, struct.unpack_from('<I', pe_data, pos + 20)[0]))
+        pos = pe_data.find(_IFLASH_PREFIX + tag, pos + 1)
+    if len(found) != 1:
+        raise ValueError(f"Unexpected firmware layout: {len(found)} "
+                         f"{tag.decode()} records, expected 1")
+    return found[0]
 
-    The slot keeps its size and is zero-padded, like the stock files, so the
-    section never extends into the signature table appended after it. If the new
-    signature is larger than the slot, the section is grown to match.
-    `data` must already have the PE signature table stripped.
-    """
+
+def _pe_signing_offsets(pe_data):
+    """Return (checksum offset, security directory offset) of a PE."""
+    if pe_data[:2] != b'MZ':
+        raise ValueError("Unexpected firmware layout: no PE where one was expected")
+    pe = struct.unpack_from('<I', pe_data, 0x3C)[0]
+    if pe_data[pe:pe + 4] != b'PE\x00\x00':
+        raise ValueError("Unexpected firmware layout: invalid PE signature")
+    opt = pe + 24
+    magic = struct.unpack_from('<H', pe_data, opt)[0]
+    return opt + 64, opt + (112 if magic == 0x20B else 96) + 32
+
+
+def _attach_pe_signature(body, cert_der, key):
+    """Sign a PE that has no signature table, append the table, fix the checksum."""
+    data = bytearray(body)
+    checksum_offset, secdir_offset = _pe_signing_offsets(data)
+    struct.pack_into('<II', data, secdir_offset, 0, 0)
+    struct.pack_into('<I', data, checksum_offset, 0)
+    pkcs7 = _build_pkcs7(_compute_authenticode_hash(bytes(data)), cert_der, key)
+    win_cert = _build_win_certificate(pkcs7)
+    struct.pack_into('<II', data, secdir_offset, len(data), len(win_cert))
+    data.extend(win_cert)
+    struct.pack_into('<I', data, checksum_offset, _compute_pe_checksum(bytes(data)))
+    return bytes(data)
+
+
+def _set_last_section_end(data):
+    """Make the last PE section, and SizeOfImage, end at the end of `data`."""
     pe = struct.unpack_from('<I', data, 0x3C)[0]
     opt = pe + 24
     count = struct.unpack_from('<H', data, pe + 6)[0]
     table = opt + struct.unpack_from('<H', data, pe + 20)[0]
     section_align, file_align = struct.unpack_from('<II', data, opt + 32)
-
-    # Last section in the file
     sec = max((table + 40 * i for i in range(count)),
               key=lambda o: sum(struct.unpack_from('<II', data, o + 16)))
-    vsize, vaddr, raw_size, raw_ptr = struct.unpack_from('<IIII', data, sec + 8)
-    if not raw_ptr <= cert_off < raw_ptr + raw_size:
-        raise ValueError("Unexpected firmware layout: the internal signature is "
-                         "not in the last PE section")
-
-    end = max(len(data), raw_ptr + raw_size)
-    needed = cert_off + len(win_cert)
-    if needed > end:
-        end = needed + (-needed % file_align)
-        raw_size = end - raw_ptr
-        vsize = max(vsize, raw_size)
-        struct.pack_into('<IIII', data, sec + 8, vsize, vaddr, raw_size, raw_ptr)
-
-    data[cert_off:] = win_cert + bytes(end - needed)
-    image_end = vaddr + max(vsize, raw_size)
+    vaddr, _, raw_ptr = struct.unpack_from('<III', data, sec + 12)
+    size = len(data) - raw_ptr
+    if size <= 0 or len(data) % file_align:
+        raise ValueError("Unexpected firmware layout: cannot resize the last PE section")
+    struct.pack_into('<I', data, sec + 8, size)
+    struct.pack_into('<I', data, sec + 16, size)
+    image_end = vaddr + size
     struct.pack_into('<I', data, opt + 56, image_end + (-image_end % section_align))
 
 
-def _find_iflash_structures(data):
-    """Find _IFLASH_BIOSCER and _IFLASH_BIOSCR2 in firmware."""
-    bioscer = data.find(_IFLASH_BIOSCER_MAGIC)
-    bioscr2 = data.find(_IFLASH_BIOSCR2_MAGIC)
-    if bioscer >= 0 and bioscr2 >= 0:
-        return bioscer, bioscr2
-    return None, None
+def _resign_inner_layers(body, cert_der, key):
+    """Re-sign the BIOS image and the inner PE of an outer PE without its signature.
 
+    Returns `body` unchanged if it holds no IFLASH records.
+    """
+    if _IFLASH_PREFIX + b'DRV_IMG' not in body:
+        if _IFLASH_PREFIX + b'BIOSCER' in body:
+            raise ValueError("Unexpected firmware layout: BIOSCER record without DRV_IMG")
+        return bytes(body)
 
-# DeckHD-proven flag transformations for h2offt QA mode.
-_IFLASH_FLAG_MAP = {
-    b'_IFLASH_DRV_IMG': lambda f: f | 0x08,
-    b'_IFLASH_BIOSIMG': lambda f: 0x08 if f == 0x20 else f,
-    b'_IFLASH_INI_IMG': lambda f: 0x68,
-    b'_IFLASH_BIOSCER': lambda f: 0x08,
-    b'_IFLASH_BIOSCR2': lambda f: 0x08,
-}
+    from cryptography.hazmat.primitives import hashes as _hashes
+    from cryptography.hazmat.primitives.asymmetric import padding as _padding
 
+    # The inner PE's own header says where its signature starts. The record's
+    # payload size is not used, because versions up to 2.0.2 wrote a wrong one.
+    drv, _ = _find_iflash_record(body, b'DRV_IMG')
+    drv_start = drv + _IFLASH_HEADER_SIZE
+    inner = bytearray(body[drv_start:])
+    _, secdir_offset = _pe_signing_offsets(inner)
+    inner_end = struct.unpack_from('<I', inner, secdir_offset)[0]
+    if not 0 < inner_end <= len(inner) - 8:
+        raise ValueError("Unexpected firmware layout: the inner PE is not signed")
+    old_cert_size = struct.unpack_from('<I', inner, inner_end)[0]
+    if any(inner[inner_end + old_cert_size:]):
+        raise ValueError("Unexpected firmware layout: data after the inner PE")
+    del inner[inner_end:]
 
-def _update_iflash_flags(data):
-    """Update all _IFLASH structure flags for h2offt QA/self-signed mode."""
-    pos = 0
-    updated = []
-    while pos < len(data):
-        idx = data.find(b'_IFLASH_', pos)
-        if idx < 0:
-            break
-        for magic, transform in _IFLASH_FLAG_MAP.items():
-            if data[idx:idx + len(magic)] == magic:
-                old_flag = data[idx + _IFLASH_FLAGS_OFFSET]
-                new_flag = transform(old_flag)
-                if old_flag != new_flag:
-                    data[idx + _IFLASH_FLAGS_OFFSET] = new_flag
-                    updated.append((idx, magic.decode(), old_flag, new_flag))
-                if magic == b'_IFLASH_DRV_IMG':
-                    data[idx + _IFLASH_DRV_FLAGS2_OFFSET] = new_flag
-                break
-        pos = idx + 1
-    return updated
+    # BIOSCER: RSA signature of the BIOS image
+    img, img_size = _find_iflash_record(inner, b'BIOSIMG')
+    cer, cer_size = _find_iflash_record(inner, b'BIOSCER')
+    img += _IFLASH_HEADER_SIZE
+    cer += _IFLASH_HEADER_SIZE
+    if not img_size or img + img_size > len(inner) or cer + cer_size > len(inner):
+        raise ValueError("Unexpected firmware layout: a record runs past the inner PE")
+    if key.key_size != cer_size * 8:
+        raise ValueError(f"This firmware needs an RSA-{cer_size * 8} signing key, "
+                         f"but the key is RSA-{key.key_size}")
+    inner[cer:cer + cer_size] = key.sign(bytes(inner[img:img + img_size]),
+                                         _padding.PKCS1v15(), _hashes.SHA256())
+
+    # Inner PE, then the record and section that hold it
+    signed_inner = _attach_pe_signature(inner, cert_der, key)
+    total = _IFLASH_HEADER_SIZE + len(signed_inner)
+    total += -total % _IFLASH_ALIGN
+    data = bytearray(body[:drv_start]) + signed_inner
+    data.extend(bytes(drv + total - len(data)))
+    struct.pack_into('<II', data, drv + 16, total, len(signed_inner))
+    _set_last_section_end(data)
+    return bytes(data)
 
 
 def _build_spc_indirect_data(pe_hash):
@@ -971,7 +1591,6 @@ def sign_firmware(data_in: bytes, key_path: str = None, cert_path: str = None) -
     """
     from cryptography.hazmat.primitives import hashes as _hashes
     from cryptography.hazmat.primitives.asymmetric import rsa as _rsa
-    from cryptography.hazmat.primitives.asymmetric import padding as _padding
     from cryptography.x509 import CertificateBuilder, Name, NameAttribute, NameOID
     from cryptography import x509 as _x509
     from cryptography.hazmat.primitives.serialization import Encoding, load_pem_private_key
@@ -987,7 +1606,6 @@ def sign_firmware(data_in: bytes, key_path: str = None, cert_path: str = None) -
 
     opt_start = pe_offset + 4 + 20
     magic = struct.unpack_from('<H', data, opt_start)[0]
-    checksum_offset = opt_start + 64
     dd_start = opt_start + (112 if magic == 0x20B else 96)
     secdir_offset = dd_start + 32
 
@@ -1038,58 +1656,11 @@ def sign_firmware(data_in: bytes, key_path: str = None, cert_path: str = None) -
             .sign(key, _hashes.SHA256()))
         cert_der = cert.public_bytes(Encoding.DER)
 
-    # Step 2: Handle Insyde _IFLASH internal integrity structures
-    bioscer_off, bioscr2_off = _find_iflash_structures(bytes(data))
+    # Step 2: Re-sign the BIOS image and the inner PE
+    data = _resign_inner_layers(bytes(data), cert_der, key)
 
-    if bioscer_off is not None and bioscr2_off is not None:
-        _update_iflash_flags(data)
-
-        bioscr2_cert_off = bioscr2_off + _IFLASH_BIOSCR2_CERT_OFFSET
-
-        bioscr2_body = bytearray(data)
-        struct.pack_into('<I', bioscr2_body, secdir_offset, 0)
-        struct.pack_into('<I', bioscr2_body, secdir_offset + 4, 0)
-        struct.pack_into('<I', bioscr2_body, checksum_offset, 0)
-        bioscr2_hash = _compute_authenticode_hash(bytes(bioscr2_body))
-        bioscr2_pkcs7 = _build_pkcs7(bioscr2_hash, cert_der, key)
-        bioscr2_wc = _build_win_certificate(bioscr2_pkcs7)
-
-        _replace_bioscr2_cert(data, bioscr2_cert_off, bioscr2_wc)
-
-    # Step 3: Clear header fields for PE hash computation
-    struct.pack_into('<I', data, secdir_offset, 0)
-    struct.pack_into('<I', data, secdir_offset + 4, 0)
-    struct.pack_into('<I', data, checksum_offset, 0)
-
-    # Step 4: Compute PE Authenticode hash
-    pe_hash = _compute_authenticode_hash(bytes(data))
-
-    # Step 5: Build PE PKCS#7 SignedData
-    pkcs7 = _build_pkcs7(pe_hash, cert_der, key)
-
-    # Step 6: Build and append WIN_CERTIFICATE
-    win_cert = _build_win_certificate(pkcs7)
-    cert_offset = len(data)
-    struct.pack_into('<I', data, secdir_offset, cert_offset)
-    struct.pack_into('<I', data, secdir_offset + 4, len(win_cert))
-    data.extend(win_cert)
-
-    # Step 7: Compute and write PE checksum
-    checksum = _compute_pe_checksum(bytes(data))
-    struct.pack_into('<I', data, checksum_offset, checksum)
-
-    # Self-check
-    verify_data = bytearray(data[:cert_offset])
-    struct.pack_into('<I', verify_data, secdir_offset, 0)
-    struct.pack_into('<I', verify_data, secdir_offset + 4, 0)
-    struct.pack_into('<I', verify_data, checksum_offset, 0)
-    verify_hash = _compute_authenticode_hash(bytes(verify_data))
-    if verify_hash != pe_hash:
-        raise RuntimeError(
-            "Signing self-check FAILED: Authenticode hash mismatch. "
-            f"Expected {pe_hash.hex()}, got {verify_hash.hex()}")
-
-    return bytes(data), key_pem, cert_der
+    # Step 3: Sign the outer PE
+    return _attach_pe_signature(data, cert_der, key), key_pem, cert_der
 
 # ── DMI / SMBIOS (AMI DmiEdit $DMI Store) ──
 AMI_DMI_MAGIC = b'$DMI'
@@ -1215,6 +1786,19 @@ C_BG='#1a1b26'; C_BGL='#24283b'; C_BGE='#1f2335'; C_FG='#c0caf5'; C_FGD='#565f89
 C_ACC='#7aa2f7'; C_GRN='#9ece6a'; C_RED='#f7768e'; C_ORG='#ff9e64'; C_CYN='#7dcfff'; C_BDR='#3b4261'
 C_BTN='#3d59a1'; C_BTH='#5177c9'
 
+# Text for the "Hidden BIOS Menus" window
+HIDDEN_MENU_NOTES = [
+    ("Administer Secure Boot", "Turn Secure Boot on or off and manage its keys."),
+    ("AMD PBS", "Board options such as PCIe, GPU and voltages. Many are for AMD's test "
+                "boards and do nothing useful on a Deck."),
+    ("AMD CBS", "CPU, memory timing, GPU and power options. Wrong memory or voltage "
+                "settings can stop a Deck from starting."),
+    ("Power limit", "The default stays at 15 W. With \"Allow power limits up to 50 W\" ticked, you "
+                    "can choose up to 50 W for Fast and Slow PPT in the BIOS. The sustained limit "
+                    "is a separate AMD CBS setting, also 15 W by default. More power means more "
+                    "heat and less battery life."),
+]
+
 class APCBToolGUI:
     def __init__(self, root):
         self.root = root; root.title(APP_TITLE); root.configure(bg=C_BG)
@@ -1243,6 +1827,7 @@ class APCBToolGUI:
             s.configure(n, **kw)
         s.configure('TButton', font=('Segoe UI',10), padding=(16,8), background=C_BTN, foreground=C_FGB, borderwidth=0)
         s.map('TButton', background=[('active',C_BTH),('disabled',C_BGL)], foreground=[('disabled',C_FGD)])
+        s.configure('Small.TButton', padding=(10,3), width=0)
         s.configure('Action.TButton', font=('Segoe UI',11,'bold'), padding=(24,10), background=C_GRN, foreground=C_BG)
         s.map('Action.TButton', background=[('active','#b5e685'),('disabled',C_BGL)], foreground=[('disabled',C_FGD)])
         s.configure('TCombobox', fieldbackground=C_BGE, background=C_BGL, foreground=C_FG,
@@ -1265,12 +1850,20 @@ class APCBToolGUI:
         h = ttk.Frame(top); h.pack(fill='x')
         ttk.Label(h, text="SD Memory Mod Tool", style='Title.TLabel').pack(side='left')
         ttk.Label(h, text=f"v{APP_VERSION}", style='Subtitle.TLabel').pack(side='left', padx=(8,0), pady=(4,0))
+        ttk.Button(h, text="BIOS Menu Warnings", style='Small.TButton', command=self._show_menu_notes).pack(side='right')
         # Two-column paned layout
         paned = ttk.PanedWindow(self.root, orient='horizontal')
         paned.pack(fill='both', expand=True, padx=16, pady=(4,4))
         self._paned = paned
         # LEFT COLUMN — settings + buttons
         left = ttk.Frame(paned); paned.add(left, weight=0)
+        # Button row — packed first so the buttons stay visible in a small window
+        br = ttk.Frame(left); br.pack(side='bottom', fill='x', pady=(8,4))
+        self.btn_mod = ttk.Button(br, text="Apply Modification", style='Action.TButton', command=self._do_modify, state='disabled'); self.btn_mod.pack(side='left')
+        self.btn_ana = ttk.Button(br, text="Analyze Only", command=self._do_analyze, state='disabled'); self.btn_ana.pack(side='left', padx=(8,0))
+        # Footer warning
+        ft = ttk.Frame(left); ft.pack(side='bottom', fill='x', pady=(4,0))
+        ttk.Label(ft, text="Always back up your original BIOS before modifying.", style='Subtitle.TLabel').pack(side='left')
         # File selection row
         ff = ttk.Frame(left); ff.pack(fill='x', pady=(8,8))
         ttk.Button(ff, text="Open BIOS File", command=self._open_file).pack(side='left')
@@ -1307,7 +1900,8 @@ class APCBToolGUI:
             rf = tk.Frame(tc, bg=C_BGL); rf.pack(fill='x', pady=(0,4))
             rb = ttk.Radiobutton(rf, text=txt, variable=self.target_var, value=val); rb.pack(side='left')
             self.target_radios[val] = rb
-            ttk.Label(rf, text=f"-- {desc}", style='Status.TLabel').pack(side='left', padx=(8,0))
+            label = ttk.Label(rf, text=f"-- {desc}", style='Status.TLabel'); label.pack(side='left', padx=(8,0))
+            if val == 16: self.restore_label = label
         of = tk.Frame(tc, bg=C_BGL); of.pack(fill='x', pady=(6,0))
         self.magic_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(of, text="Modify APCB magic byte (cosmetic, not required)", variable=self.magic_var).pack(side='left')
@@ -1319,6 +1913,24 @@ class APCBToolGUI:
             state='disabled', width=20, font=('Segoe UI', 9))
         self.screen_combo.pack(side='left', padx=(8,0))
         tk.Label(df, text="(Steam Deck LCD only)", bg=C_BGL, fg=C_FGD, font=('Segoe UI', 9)).pack(side='left', padx=(8,0))
+        # Boot logo
+        lf = self.logo_row = tk.Frame(tc, bg=C_BGL); lf.pack(fill='x', pady=(4,0))
+        tk.Label(lf, text="Boot logo:", bg=C_BGL, fg=C_FG, font=('Segoe UI', 10)).pack(side='left')
+        self.logo_path = None
+        self.logo_button = ttk.Button(lf, text="Choose PNG...", style='Small.TButton', command=self._choose_logo, state='disabled')
+        self.logo_button.pack(side='left', padx=(8,0))
+        self.logo_preview = ttk.Button(lf, text="Preview", style='Small.TButton', command=self._preview_logo, state='disabled')
+        self.logo_preview.pack(side='left', padx=(4,0))
+        self.logo_clear = ttk.Button(lf, text="Clear", style='Small.TButton', command=self._clear_logo, state='disabled')
+        self.logo_clear.pack(side='left', padx=(4,0))
+        self.logo_label = tk.Label(tc, text="", bg=C_BGL, fg=C_FGD, font=('Segoe UI', 9), anchor='w')
+        self.logo_window = None
+        # Power limit
+        pf = tk.Frame(tc, bg=C_BGL); pf.pack(fill='x', pady=(4,0))
+        self.power_var = tk.BooleanVar(value=False)
+        self.power_check = ttk.Checkbutton(pf, text="Allow power limits up to 50 W (default stays 15 W)",
+            variable=self.power_var, state='disabled')
+        self.power_check.pack(side='left')
         # Speed setting
         spf = tk.Frame(tc, bg=C_BGL); spf.pack(fill='x', pady=(4,0))
         tk.Label(spf, text="SPD Timings:", bg=C_BGL, fg=C_FG, font=('Segoe UI', 10)).pack(side='left')
@@ -1331,13 +1943,6 @@ class APCBToolGUI:
         tk.Label(spf, text="(SPD timing capability \u2014 actual speed set via CBS/PBS)", bg=C_BGL, fg=C_FGD, font=('Segoe UI', 9)).pack(side='left', padx=(8,0))
         # SPD entry section label
         ttk.Label(left, text="SPD Entries to Modify", style='Section.TLabel').pack(anchor='w', pady=(4,4))
-        # Button row — pack BEFORE canvas so buttons always visible at bottom
-        br = ttk.Frame(left); br.pack(side='bottom', fill='x', pady=(8,4))
-        self.btn_mod = ttk.Button(br, text="Apply Modification", style='Action.TButton', command=self._do_modify, state='disabled'); self.btn_mod.pack(side='left')
-        self.btn_ana = ttk.Button(br, text="Analyze Only", command=self._do_analyze, state='disabled'); self.btn_ana.pack(side='left', padx=(8,0))
-        # Footer warning — pack BEFORE canvas
-        ft = ttk.Frame(left); ft.pack(side='bottom', fill='x', pady=(4,0))
-        ttk.Label(ft, text="Always back up your original BIOS before modifying.", style='Subtitle.TLabel').pack(side='left')
         # SPD entry canvas — fills remaining space
         self.entry_outer = tk.Frame(left, bg=C_BDR, padx=1, pady=1); self.entry_outer.pack(fill='both', expand=True, pady=(0,4))
         self.entry_canvas = tk.Canvas(self.entry_outer, bg=C_BGL, highlightthickness=0, height=100)
@@ -1364,8 +1969,8 @@ class APCBToolGUI:
         right = ttk.Frame(paned); paned.add(right, weight=1)
         lh = ttk.Frame(right); lh.pack(fill='x', pady=(8,4))
         ttk.Label(lh, text="Log Output", style='Section.TLabel').pack(side='left')
-        ttk.Button(lh, text="Copy Log", command=self._copy_log).pack(side='right', padx=(4,0))
-        ttk.Button(lh, text="Clear Log", command=self._log_clear).pack(side='right')
+        ttk.Button(lh, text="Copy", style='Small.TButton', command=self._copy_log).pack(side='right', padx=(4,0))
+        ttk.Button(lh, text="Clear", style='Small.TButton', command=self._log_clear).pack(side='right')
         lf = tk.Frame(right, bg=C_BDR, padx=1, pady=1); lf.pack(fill='both', expand=True)
         self.log = scrolledtext.ScrolledText(lf, wrap='none', font=('Consolas',9), bg=C_BGE, fg=C_FG, insertbackground=C_FG,
             selectbackground=C_ACC, selectforeground=C_BG, relief='flat', borderwidth=0, padx=8, pady=8, state='disabled')
@@ -1379,8 +1984,11 @@ class APCBToolGUI:
         self.log.tag_configure('header', foreground=C_FGB, font=('Consolas',9,'bold'))
         # Set initial sash position after layout
         def _set_sash():
+            # Left 40%, Log 60%, but never cut off the controls on the left
             pw = paned.winfo_width()
-            paned.sashpos(0, int(pw * 0.40))  # Left 40%, Log 60%
+            needed = max(w.winfo_rootx() - left.winfo_rootx() + w.winfo_reqwidth()
+                         for w in (self.btn_dmi_import, self.power_check))
+            paned.sashpos(0, max(int(pw * 0.40), needed + 20))
         self.root.after(100, _set_sash)
 
     def _log(self, text, tag='info'):
@@ -1675,7 +2283,8 @@ class APCBToolGUI:
             cw.configure(state='readonly')
             b6w.configure(state='normal', fg=C_FG, insertbackground=C_FG)
             b12w.configure(state='normal', fg=C_FG, insertbackground=C_FG)
-            density_var.set(f"{self.target_var.get()}GB")
+            row = next((r for r in self.entry_rows if r['density_var'] is density_var), None)
+            density_var.set(self._target_density(row))
             # Enable SPD timing widgets
             if scw: scw.configure(state='readonly')
             if tws:
@@ -1697,7 +2306,6 @@ class APCBToolGUI:
     def _toggle_all(self):
         """Toggle all entry checkboxes and enable/disable widgets."""
         val = self.select_all_var.get()
-        density_str = f"{self.target_var.get()}GB"
         speed_str = self.speed_var.get()
         for row in self.entry_rows:
             row['enabled_var'].set(val)
@@ -1708,7 +2316,7 @@ class APCBToolGUI:
                 row['combo_widget'].configure(state='readonly')
                 row['byte6_widget'].configure(state='normal', fg=C_FG, insertbackground=C_FG)
                 row['byte12_widget'].configure(state='normal', fg=C_FG, insertbackground=C_FG)
-                row['density_var'].set(density_str)
+                row['density_var'].set(self._target_density(row))
                 # Enable SPD timing widgets
                 if 'speed_widget' in row:
                     row['speed_widget'].configure(state='readonly')
@@ -1730,13 +2338,21 @@ class APCBToolGUI:
                     for tw in row['timing_widgets']:
                         tw.configure(state='disabled')
 
+    def _ally_restore(self):
+        """True if the global target puts back ASUS's settings."""
+        return self.target_var.get() == 16 and self.detected_device in ALLY_DEVICES
+
+    def _target_density(self, row):
+        """Return the density the global target gives to an entry row."""
+        target = self.target_var.get()
+        if row and self._ally_restore(): target = ALLY_STOCK_GB.get(row['original_name'], target)
+        return f"{target}GB"
+
     def _sync_target_to_entries(self, *args):
         """When global target changes, update all checked entries' density dropdowns and hex fields."""
-        target = self.target_var.get()
-        density_str = f"{target}GB"
         for row in self.entry_rows:
             if row['enabled_var'].get():
-                row['density_var'].set(density_str)
+                row['density_var'].set(self._target_density(row))
                 # Hex fields are auto-updated by the density_var trace callback
 
     def _sync_speed_to_entries(self, *args):
@@ -1780,9 +2396,12 @@ class APCBToolGUI:
         if not fp: return
         self._log_clear(); self._log(f"Loading: {fp}", 'accent')
         try:
-            with open(fp,'rb') as f: data = f.read()
+            with open(fp,'rb') as f: file_data = f.read()
+            data = _strip_asus_header(file_data)
         except Exception as e: self._log(f"ERROR: {e}", 'error'); return
         self.loaded_file, self.loaded_data = fp, data
+        self.asus_header_removed = data is not file_data
+        if self.asus_header_removed: self._log(ASUS_HEADER_NOTE, 'warning')
         fn, fs = os.path.basename(fp), len(data)
         self.file_label.configure(text=fn); self.lbl_fn.configure(text=fn)
         self.lbl_fs.configure(text=f"{fs:,} bytes ({fs/1024/1024:.2f} MB)")
@@ -1818,12 +2437,20 @@ class APCBToolGUI:
         else:
             self.target_radios[64].configure(state='disabled')
             if self.target_var.get() == 64: self.target_var.set(32)
+        is_ally = self.detected_device in ALLY_DEVICES
+        self.target_radios[16].configure(text="ASUS Restore" if is_ally else "16GB Restore")
+        self.restore_label.configure(text="-- " + ("ASUS's own setting for each chip" if is_ally else "Restores stock configuration"))
         # Enable screen patch dropdown only for Steam Deck LCD (not OLED)
         if self.detected_device == 'steam_deck' and self.sd_variant != SteamDeckVariant.OLED:
             self.screen_combo.configure(state='readonly')
         else:
             self.screen_var.set('None')
             self.screen_combo.configure(state='disabled')
+        self._clear_logo()
+        is_deck = self.detected_device == 'steam_deck'
+        self.logo_button.configure(state='normal' if is_deck else 'disabled')
+        self.power_var.set(False)
+        self.power_check.configure(state='normal' if is_deck else 'disabled')
         # Enable SPD timings dropdown on file load
         self.speed_combo.configure(state='readonly')
         self._log(f"Format: {'PE firmware (.fd)' if data[:2]==b'MZ' else 'Raw SPI dump'}", 'dim')
@@ -1946,6 +2573,12 @@ class APCBToolGUI:
             entry_mods.append(mod)
         if not entry_mods:
             messagebox.showwarning("No Entries Selected", "Select at least one SPD entry to modify."); return
+        entries = next((b.spd_entries for b in self.blocks if b.is_memg and b.spd_entries), [])
+        if self._ally_restore():
+            error = _ally_restore_error(entries, [m['index'] for m in entry_mods])
+            if error: messagebox.showerror("Unknown Chip", error); return
+        restore = self._ally_restore() and all(
+            ALLY_STOCK_GB[entries[m['index']].module_name] == m['target_gb'] for m in entry_mods)
         # Determine output filename from most common target
         targets = [m['target_gb'] for m in entry_mods if m.get('target_gb') is not None]
         if targets:
@@ -1953,7 +2586,8 @@ class APCBToolGUI:
         else:
             primary_target = None
         sp = Path(self.loaded_file)
-        if primary_target == 64: suffix = '_64GB'
+        if restore: suffix = '_stock'
+        elif primary_target == 64: suffix = '_64GB'
         elif primary_target == 32: suffix = '_32GB'
         elif primary_target == 16: suffix = '_stock'
         else: suffix = '_custom'
@@ -1976,6 +2610,7 @@ class APCBToolGUI:
         parts = [f"{t}GB" for t in unique_targets]
         if has_custom: parts.append('Custom')
         target_summary = ', '.join(parts) if parts else 'Custom'
+        if restore: target_summary = "ASUS's settings"
         self._log("═"*70, 'header'); self._log(f"  MODIFYING SPD ENTRIES ({target_summary})", 'header'); self._log("═"*70, 'header')
         self._log(f"  Input:  {os.path.basename(self.loaded_file)}", 'info')
         self._log(f"  Output: {os.path.basename(op)}", 'info')
@@ -1995,12 +2630,7 @@ class APCBToolGUI:
         else:
             self._log(f"  Output: SPI flash ready", 'dim')
         # Resolve screen selection to profile key
-        screen_selection = self.screen_var.get()
-        screen_key = None
-        if screen_selection != 'None':
-            for key, profile in SCREEN_PROFILES.items():
-                if profile['name'] == screen_selection:
-                    screen_key = key; break
+        screen_key = self._selected_screen()
         if screen_key:
             self._log(f"  Screen: {SCREEN_PROFILES[screen_key]['name']} patch enabled", 'cyan')
         try:
@@ -2015,8 +2645,20 @@ class APCBToolGUI:
                         self._log(f"    0x{off:08X}: {desc}", 'dim')
                     self._log(f"  {screen_name}: {len(screen_patches)} patch(es) applied", 'success')
                 else:
-                    self._log(f"  {screen_name}: No patchable blocks found (may already be patched)", 'warning')
-            mods = modify_bios_data(data, entry_mods, self.magic_var.get())
+                    self._log(f"  {screen_name}: This firmware already has this patch", 'warning')
+            if self.logo_path:
+                self._log(f"\n  Replacing boot logo (takes a few seconds)...", 'accent')
+                self.root.update_idletasks()
+                logo_patches = patch_logo(data, load_logo(self.logo_path, screen_key))
+                for off, desc in logo_patches: self._log(f"    0x{off:08X}: {desc}", 'dim')
+                if not logo_patches: self._log(f"  This firmware already has this boot logo", 'warning')
+            if self.power_var.get():
+                self._log(f"\n  Raising the highest power limit (takes a few seconds)...", 'accent')
+                self.root.update_idletasks()
+                power_patches = patch_power_limit(data)
+                for off, desc in power_patches: self._log(f"    0x{off:08X}: {desc}", 'dim')
+                if not power_patches: self._log(f"  This firmware already allows 50 W, with a 15 W default", 'warning')
+            mods = modify_bios_data(data, entry_mods, self.magic_var.get(), restore)
             self._log(f"\n  Byte changes: {len(mods)}", 'success')
             for off,old,new in mods: self._log(f"    0x{off:08X}: 0x{old:02X} → 0x{new:02X}", 'dim')
             od = bytes(data)
@@ -2082,9 +2724,14 @@ class APCBToolGUI:
                     self._log(f"  {flash_msg}", 'success')
                 else:
                     flash_msg = "Ready for SPI flash."
+                    if self.asus_header_removed:
+                        flash_msg += (" The ASUS update header was removed. This file does not contain your "
+                                      "device's serial number.")
                     self._log(f"  {flash_msg}", 'success')
                 msg = f"Modified {len(entry_mods)} entries ({target_summary})!\n\nDevice: {dev_name}\n{op}\n\n{len(mods)} bytes changed."
                 if screen_key: msg += f"\n{SCREEN_PROFILES[screen_key]['name']} screen patch applied."
+                if self.logo_path: msg += "\nBoot logo replaced."
+                if self.power_var.get(): msg += "\nPower limits up to 50 W allowed, default 15 W."
                 if signing_info:
                     msg += f"\nSigned with self-signed certificate."
                     msg += f"\nCertificate: {os.path.basename(signing_info['cert'])}"
@@ -2097,6 +2744,75 @@ class APCBToolGUI:
         except Exception as e:
             self._log(f"\n  ERROR: {e}", 'error'); messagebox.showerror("Error", str(e))
             import traceback; self._log(traceback.format_exc(), 'error')
+
+    def _selected_screen(self):
+        """Return the profile key of the selected screen patch, or None."""
+        return next((key for key, profile in SCREEN_PROFILES.items()
+                     if profile['name'] == self.screen_var.get()), None)
+
+    def _choose_logo(self):
+        path = filedialog.askopenfilename(title="Choose Boot Logo", filetypes=[("PNG images", "*.png")])
+        if not path: return
+        try:
+            load_logo(path, self._selected_screen())
+        except (ValueError, OSError) as e:
+            messagebox.showerror("Boot Logo", str(e)); return
+        self.logo_path = path
+        self.logo_label.configure(text=os.path.basename(path))
+        self.logo_label.pack(fill='x', after=self.logo_row)
+        self.logo_preview.configure(state='normal')
+        self.logo_clear.configure(state='normal')
+        self._preview_logo()
+
+    def _clear_logo(self):
+        self.logo_path = None
+        self.logo_label.pack_forget()
+        self.logo_preview.configure(state='disabled')
+        self.logo_clear.configure(state='disabled')
+        if self.logo_window: self.logo_window.destroy()
+        self.logo_window = None
+
+    def _popup(self, title):
+        win = tk.Toplevel(self.root, bg=C_BG, padx=16, pady=12)
+        win.title(title); win.transient(self.root); win.resizable(False, False)
+        win.bind('<Escape>', lambda event: win.destroy())
+        return win
+
+    def _preview_logo(self):
+        """Show the logo at its size on the screen, scaled down."""
+        screen_key = self._selected_screen()
+        try:
+            png = load_logo(self.logo_path, screen_key)
+        except (ValueError, OSError) as e:
+            messagebox.showerror("Boot Logo", str(e)); return
+        width, height = struct.unpack_from('>II', png, 16)
+        screen_w, screen_h = LOGO_MAX_SIZE[screen_key]
+        scale = screen_w // 640
+        if self.logo_window: self.logo_window.destroy()
+        win = self.logo_window = self._popup("Boot Logo Preview")
+        canvas = tk.Canvas(win, width=screen_w // scale, height=screen_h // scale, bg='black',
+            highlightbackground=C_BDR, highlightthickness=2)
+        canvas.pack()
+        image = tk.PhotoImage(master=win, data=base64.b64encode(png)).subsample(scale)
+        canvas.create_image(2 + screen_w // scale // 2, 2 + screen_h // scale // 2, image=image)
+        canvas.image = image    # Tk does not keep a reference
+        note = (f"{os.path.basename(self.logo_path)}: {width}x{height}, {len(png):,} of {LOGO_MAX_BYTES:,} bytes\n"
+                f"This is the whole {screen_w}x{screen_h} screen, scaled down to fit this window. The logo keeps its full size\n"
+                "in the BIOS. The exact position on the Deck is not confirmed.")
+        if png[25] == 6: note += "\nTransparent areas may look different on the Deck. A solid background is safer."
+        tk.Label(win, text=note, bg=C_BG, fg=C_FG, font=('Segoe UI', 9), justify='left').pack(anchor='w', pady=(8,8))
+        ttk.Button(win, text="Close", command=win.destroy).pack(anchor='e')
+
+    def _show_menu_notes(self):
+        win = self._popup("Hidden BIOS Menus")
+        tk.Label(win, text="Valve hides these menus in the Steam Deck BIOS. This tool does not unlock them.\n"
+            "Read this first if your BIOS file already has them unlocked.",
+            bg=C_BG, fg=C_ORG, font=('Segoe UI', 10, 'bold'), justify='left').pack(anchor='w', pady=(0,8))
+        for name, text in HIDDEN_MENU_NOTES:
+            tk.Label(win, text=name, bg=C_BG, fg=C_ACC, font=('Segoe UI', 10, 'bold')).pack(anchor='w')
+            tk.Label(win, text=text, bg=C_BG, fg=C_FG, font=('Segoe UI', 10), justify='left',
+                wraplength=560).pack(anchor='w', pady=(0,8))
+        ttk.Button(win, text="Close", command=win.destroy).pack(anchor='e')
 
     def _export_dmi(self):
         """Export DMI/SMBIOS data from loaded firmware to JSON file."""
@@ -2183,7 +2899,7 @@ def main() -> None:
     # Tk reports DPI-scaled values (e.g. 2560x1440 for 4K at 150%)
     # Target: ~60% physical screen width, ~80% physical height
     w = int(sw * 0.55)
-    h = int(sh * 0.75)
+    h = max(int(sh * 0.75), min(700, sh - 100))    # A Steam Deck screen is 800 high
     x = int(sw * 0.01)
     y = max(10, (sh - h) // 2 - 30)
     root.geometry(f"{w}x{h}+{x}+{y}")

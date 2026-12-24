@@ -10,7 +10,9 @@ Patches the APCB (AMD Platform Configuration Block) SPD entries in firmware to r
 - **Interactive CLI** -- DiskPart-style nested menus for per-entry SPD editing, module renaming, and screen patching
 - **Batch Mode** -- One-command patching with `--target` for scripting and automation
 - **Per-Entry Control** -- Select individual SPD entries to modify with custom capacity and module names
-- **Screen Patching (experimental)** -- Replace EDID and version tag for aftermarket screens (DeckHD 1200p, DeckSight OLED)
+- **Screen Patching (experimental)** -- Set up the controller firmware for aftermarket screens (DeckHD 1200p, DeckSight OLED). Stock F7A0108 to F7A0133
+- **Boot Logo (experimental)** -- Replace the Steam Deck's power-on logo with your own PNG
+- **Power Limit (experimental)** -- Allow up to 50 W in the Steam Deck BIOS menu. The default stays at 15 W
 - **Restore** -- Revert a modified BIOS back to stock configuration
 - **Multi-device** -- Auto-detects Steam Deck, ROG Ally, and ROG Ally X from firmware contents
 - **All Chip Brands** -- Patches all SPD entries by default (Micron, Samsung, SK Hynix, etc.)
@@ -54,10 +56,10 @@ python sd_apcb_tool.py modify my_bios_dump.bin my_bios_32GB.bin --target 32
 python sd_apcb_tool.py modify my_bios_dump.bin my_bios_32GB.bin --target 32 --screen deckhd
 
 # ROG Ally / Ally X: Modify for 32GB
-python sd_apcb_tool.py modify RC71L.342 RC71L_32GB.342 --target 32
+python sd_apcb_tool.py modify my_ally_dump.bin my_ally_32GB.bin --target 32
 
 # ROG Ally X: Modify for 64GB
-python sd_apcb_tool.py modify RC72LA.312 RC72LA_64GB.312 --target 64
+python sd_apcb_tool.py modify my_ally_dump.bin my_ally_64GB.bin --target 64
 
 # Steam Deck: Modify and sign a .fd (experimental, see Firmware Signing)
 python sd_apcb_tool.py modify my_bios.fd my_bios_32GB.fd --target 32
@@ -65,7 +67,7 @@ python sd_apcb_tool.py modify my_bios.fd my_bios_32GB.fd --target 32
 # Steam Deck: Modify + sign with existing key pair
 python sd_apcb_tool.py modify my_bios.fd my_bios_32GB.fd --target 32 --signing-key signing_key.pem
 
-# Restore to stock
+# Restore the stock memory settings
 python sd_apcb_tool.py modify modified.bin stock.bin --target 16
 ```
 
@@ -87,7 +89,7 @@ When you enter interactive mode, you'll see a summary of the loaded firmware:
 
 ```
   ========================================================================
-    APCB Memory Configuration Tool v2.0.2 -- Interactive Mode
+    APCB Memory Configuration Tool v2.1.0 -- Interactive Mode
   ========================================================================
 
   Device:  Steam Deck (auto-detected)
@@ -139,6 +141,7 @@ SPD commands:
 | `SELECT ALL`               | Mark all entries for modification                           |
 | `SET DENSITY <16/32/64>`   | Set target capacity for the selected entry                  |
 | `SET NAME <prefix> <rest>` | Set module name (e.g. `SET NAME MT6 2F1G32D4DR`)           |
+| `RESTORE`                  | Put back ASUS's setting for every entry (ROG Ally only)      |
 | `DESELECT`                 | Remove the selected entry from pending modifications        |
 | `DESELECT ALL`             | Clear all pending modifications                             |
 | `HELP` / `?`               | Show available commands and valid name prefixes             |
@@ -259,14 +262,20 @@ APCB [Steam Deck] > apply
 
 ## Screen Replacement Patching
 
-The tool supports patching Steam Deck LCD firmware for aftermarket screen replacements. It replaces the EDID (Extended Display Identification Data) block and tags the `$BVDT$` version string.
+The tool can patch Steam Deck LCD firmware for a DeckHD or DeckSight screen. It needs a stock BIOS from F7A0108 to F7A0133. Older versions, and files whose controller firmware was already modified, are refused.
 
-**Screen patches are experimental.** I don't have a Steam Deck with either screen to test on. The patch does not change the panel's initialization sequence or the display bridge firmware. A user in [issue #48](https://github.com/djanice1980/SD-APCB-Tool/issues/48) reported that DeckSight needs more than an EDID change and that the screen stays uninitialized with this patch.
+**Screen patches are experimental.** I don't have a Steam Deck with either screen to test on. Have an SPI programmer and a dump of your own chip before you flash one.
+
+**Don't use screen patches made with version 2.0.2 or earlier.** They changed the embedded controller (EC) firmware without updating its checksum, and left out the panel startup commands. That could leave you with a black screen or a Steam Deck that doesn't start. Make the file again from the original BIOS.
 
 ### How It Works
 
-1. **EDID Replacement** -- Locates the stock BOE EDID block (identified by manufacturer ID) and replaces it with the aftermarket screen's EDID. This tells the system the display resolution, timing, and capabilities.
-2. **Version Tag** -- Appends a tag (e.g. "DeckHD" or "DeckSight") to every `$BVDT$` version string in the firmware so you can identify a patched BIOS.
+1. **Controller firmware** -- Both copies of the EC firmware get the screen's EDID, link and timing settings, panel startup commands and a new checksum. On F7A0133 the result has to match the vendor's EC firmware exactly (DeckSight r04, or a published DeckHD build), or no file is written.
+2. **Version tag** -- " DeckHD" or " DS" is added to the BIOS version, so you can identify a patched BIOS.
+
+**F7A0133 is the best choice.** The other versions get the same settings, which I put where Valve's stock files have the matching data. DeckSight also released a build for F7A0131. For the versions before that, I have no vendor build to compare with.
+
+The vendor's boot logo is not included, but you can [add your own](#boot-logo). DeckSight's own release also installs a brightness control service in SteamOS, which this tool does not provide. Get it from [DeckSight-Public](https://github.com/ShadeTechnik/DeckSight-Public).
 
 ### Supported Screens
 
@@ -304,6 +313,46 @@ python sd_apcb_tool.py modify my_bios.bin my_bios_mod.bin --target 32 --deckhd
 3. Select "DeckHD 1200p" or "DeckSight OLED" from the dropdown (or "None" for no screen patch)
 4. Configure memory settings as usual
 5. Click "Apply Modification"
+
+## Boot Logo
+
+You can replace the logo shown at power-on, on Steam Deck LCD and OLED. **This is experimental.** The files check out, but I have not flashed one.
+
+```bash
+python sd_apcb_tool.py modify my_bios.bin my_bios_mod.bin --target 32 --logo my_logo.png
+```
+
+In interactive mode, type `LOGO my_logo.png`. In the GUI, use "Choose PNG..." next to "Boot logo". A preview shows the logo on the whole screen, scaled down to fit the window. The logo itself is not resized. The preview centers it, but I have not confirmed the exact position on a Deck.
+
+| Rule | Limit |
+|------|-------|
+| Format | PNG, 24-bit or 32-bit color, not interlaced |
+| Size on the stock screen | Up to 1280x800 (Valve's logo is 1280x720) |
+| Size with `--screen decksight` | Up to 1920x1080 |
+| Size with `--screen deckhd` | Up to 1920x1200 |
+| File size | Up to 71,735 bytes, after the tool recompresses it |
+
+The image is landscape, the way you hold the Deck. Use a simple logo on a plain background, because a photo will be over the file size limit. These limits come from Valve's and DeckSight's own logos, so they are what is known to work, not the most the BIOS could hold.
+
+This is not the SteamOS startup video. SteamOS plays that later, and you can change it without touching the BIOS.
+
+## Power Limit
+
+The Steam Deck BIOS lets you set the Fast and Slow PPT power limits between 10 W and 15 W, under Power Control > Manual. This option raises the maximum to 50 W on Steam Deck LCD and OLED. **The default stays at 15 W**, so nothing changes until you pick a higher value in the BIOS. **It is experimental**, and I have not flashed it.
+
+```bash
+python sd_apcb_tool.py modify my_bios.bin my_bios_mod.bin --target 32 --raise-power-limit
+```
+
+In interactive mode, type `POWER`. In the GUI, tick "Allow power limits up to 50 W".
+
+Before you use it:
+
+- **More power means more heat and less battery life.** Go up in small steps. 50 W is the highest value you can type, not a recommended one.
+- **The sustained limit is separate.** AMD's sustained limit also defaults to 15 W, and it is only in the hidden AMD CBS menu. This option does not change it, so long loads may still settle at 15 W.
+- **SteamOS has its own power limit**, which can override the BIOS.
+
+Some BIOS files with unlocked menus set the default to 50 W as well. Using this option on one of them puts the default back to 15 W.
 
 ## DMI Backup & Restore
 
@@ -440,13 +489,21 @@ Not confirmed to work. See [Firmware Signing](#firmware-signing-steam-deck) befo
 
 ROG Ally devices require an SPI programmer (CH341A + SOIC8 clip) to flash modified firmware. Signing is not supported for ROG Ally devices.
 
+**Start from a dump of your own chip.** It holds your device's serial number, which a BIOS download from ASUS does not have.
+
+You can also open an ASUS download, such as `RC71LAS.342`. It starts with a 2,048-byte update header that must not be written to the chip, so the tool leaves it out and saves a raw 32 MB chip image.
+
+**Don't flash an Ally file that version 2.0.2 or earlier made from an ASUS download.** Those files still have the header, and an Ally flashed with one will not start. Such a file is 33,556,480 bytes. A correct one is 33,554,432 bytes. To repair it, open it with this version and save it again.
+
+**Going back to stock:** ASUS does not use the same setting for every chip. On an Ally, `--target 16` (or `RESTORE` in the interactive SPD menu, or "ASUS Restore" in the GUI) puts back ASUS's own setting for each one. If the tool does not know a chip, it stops without writing a file. Chip names and timings are not changed. To undo everything, flash your original dump.
+
 ## Firmware Signing (Steam Deck)
 
 **Signing is experimental, and flashing the signed `.fd` with h2offt is not confirmed to work. Use an SPI programmer to flash modified firmware.**
 
-Known issue: the internal Insyde signature (`_IFLASH_BIOSCR2`) in a signed `.fd` is not correct. I don't know whether h2offt checks it.
+Versions up to 2.0.2 wrote wrong inner signatures. Don't flash a `.fd` signed with one of them. Make it again from the original file.
 
-The tool can sign a modified `.fd` with a self-signed certificate. That is only one part of what the Steam Deck checks. In testing, the signed file passed h2offt's own check but failed the UEFI check on reboot, so the update was not applied.
+The tool can sign a modified `.fd` with a self-signed certificate. That is only one part of what the Steam Deck checks. In testing, the signed file passed h2offt's own check but failed the UEFI check on reboot, so the update was not applied. That was with an older version, before the inner signatures were fixed.
 
 ### What a signed flash needs
 
@@ -495,7 +552,7 @@ If the `cryptography` library is missing, the tool prints a warning and saves th
 
 | Device | Firmware | RAM Targets | Screen Patches | Flash Method | Status |
 |--------|----------|-------------|----------------|--------------|--------|
-| Steam Deck LCD | F7A0110, F7A0113, F7A0131 | 16/32GB | DeckHD, DeckSight (experimental) | SPI programmer | Tested |
+| Steam Deck LCD | F7A0110, F7A0113, F7A0131 | 16/32GB | F7A0108 to F7A0133: DeckHD, DeckSight (experimental, untested) | SPI programmer | Memory tested |
 | Steam Deck OLED | F7G0005, F7G0112 | 16/32GB | -- | SPI programmer | Tested |
 | ROG Ally | RC71L series | 16/32/64GB | -- | SPI programmer | Tested |
 | ROG Ally X | RC72LA series | 16/32/64GB | -- | SPI programmer | Tested |
@@ -538,8 +595,11 @@ Commands:
 ```
   bios_in              Input BIOS file
   bios_out             Output BIOS file (must be different from input)
-  --target {16,32,64}  Target memory size in GB (omit for interactive mode)
-  --screen PROFILE     Apply screen replacement patch: deckhd, decksight (Steam Deck LCD only)
+  --target {16,32,64}  Target memory size in GB (omit for interactive mode).
+                       On the ROG Ally, 16 restores ASUS's setting for each chip
+  --screen PROFILE     Apply screen replacement patch: deckhd, decksight (stock Steam Deck LCD BIOS)
+  --raise-power-limit  Allow Fast and Slow PPT up to 50 W, default stays 15 W (Steam Deck only)
+  --logo PNG           Replace the boot logo with a PNG file (Steam Deck only)
   --deckhd             Shortcut for --screen deckhd
   --device TYPE        Force device type: auto, steam_deck, rog_ally, rog_ally_x
   --magic              Modify APCB magic byte (cosmetic, not required)
@@ -619,10 +679,41 @@ This is why all Steam Deck firmware ships with identical SPD timing bytes (tCK=0
 
 ### Screen Patch Architecture
 
-Screen replacement patching modifies two things in the firmware:
+The panel settings are in the embedded controller (EC) firmware. The 16 MB BIOS image holds two copies of it, at `0x00000` and `0x40000`. Offsets below are relative to each copy.
 
-- **EDID Block** -- The 128-byte Extended Display Identification Data block is located by scanning for the stock BOE manufacturer ID. It's replaced with the aftermarket screen's EDID, which defines resolution, timing, and display capabilities.
-- **$BVDT$ Version Strings** -- Every `$BVDT$` string in the firmware gets appended with a tag (e.g. "DeckHD") so a patched BIOS is identifiable.
+| Offset | Contents |
+|--------|----------|
+| `0x068E5` | EDID |
+| `0x06965` | DisplayPort link settings |
+| `0x069AF` | Panel timing |
+| `0x06E55` | Panel startup commands (5-byte records) |
+| `0x07DCF` | EDID with HDR data (DeckSight only) |
+| `0x0F2D2` | Display type (this address is for F7A0133, it moves between versions) |
+| `0x1F7FE` | Checksum: big-endian 16-bit sum of the bytes from `0x02000` to `0x1F7FD` |
+
+The tag goes into the empty space after the version in the two `$BVDT$` blocks.
+
+### Boot Logo and Compressed Volume
+
+The logo is a PNG in file `F0DA323C-43A4-48DB-AEFE-CB314F7F5F6E`, inside an LZMA-compressed UEFI volume. LCD images hold two copies of the volume (`0x314000` and `0xB14000`), OLED update files hold one (`0x378000`). The tool replaces the PNG, checks that every other file in the volume is unchanged, and compresses it again. If the logo needs more room, the volume grows in 4 KB steps so that the other files keep their alignment.
+
+### Hidden BIOS Menus (not changed by this tool)
+
+The same volume holds setup menus that Valve hides. All the Steam Deck versions I checked have them: F7A0102 to F7A0133, and F7G0107 to F7G0114.
+
+| Menu | What it holds | How it is hidden |
+|------|---------------|------------------|
+| Administer Secure Boot | Turn Secure Boot on or off, enroll or delete PK, KEK, DB and DBX keys | A front page entry that is always suppressed |
+| AMD PBS | Board options: PCIe, GPU, Thunderbolt, voltages | A flag next to the menu's ID in the form browser |
+| AMD CBS | CPU, memory timing, GPU, power and USB options | Same as AMD PBS |
+
+Many of these options are for AMD's reference boards and do nothing useful on a Steam Deck. Some of them, such as memory timing and voltage, can stop it from starting.
+
+The GUI shows these warnings under "BIOS Menu Warnings".
+
+### Power Limit Settings
+
+The Fast and Slow PPT questions are in `SetupUtility`, in the same volume. Each has a maximum and a default of 15000 mW. The tool sets the maximum to 50000, keeps the default at 15000, and updates the help text to match. Nothing after the menu caps the value: `SetupUtility` copies it to AMD's own settings, and the power driver reads it from there. The driver's sustained limit is a separate value, with its own default of 15000 mW.
 
 ## Safety
 
@@ -630,7 +721,7 @@ Screen replacement patching modifies two things in the firmware:
 - All SPD entries patched by default for broad chip compatibility
 - All APCB checksums are recalculated and verified after modification
 - The output file is re-scanned to confirm correct byte values per entry
-- Stock configuration can be restored at any time with `--target 16`
+- The stock memory settings can be restored with `--target 16`. To undo every change, flash your original dump
 - Interactive mode requires explicit `APPLY` + confirmation before any file is written
 
 ## License
@@ -651,4 +742,5 @@ This tool modifies BIOS firmware. Incorrect use can brick your device. Always:
 - The Steam Deck modding community for documenting the 32GB RAM upgrade process
 - DeckHD for their open-source BiosMaker and firmware analysis reference
 - DeckSight for the AMOLED screen replacement
+- [OpenDeckSight](https://github.com/Weldawadyathink/OpenDeckSight) for documenting the DeckSight controller changes and the `.fd` layout
 - InsydeH2O documentation for the APCB architecture details
