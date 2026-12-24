@@ -350,7 +350,8 @@ Before you use it:
 
 - **More power means more heat and less battery life.** Go up in small steps. 50 W is the highest value you can type, not a recommended one.
 - **The sustained limit is separate.** AMD's sustained limit also defaults to 15 W, and it is only in the hidden AMD CBS menu. This option does not change it, so long loads may still settle at 15 W.
-- **SteamOS has its own power limit**, which can override the BIOS.
+- **SteamOS has its own power limit**, which can override the BIOS. The standard Linux driver accepts at most 29 W for Slow PPT and 30 W for Fast PPT, so tools in SteamOS may not be able to go higher.
+- **You can check which limits are active.** In SteamOS, run `cat /sys/class/hwmon/hwmon*/power1_cap` for Slow PPT and `cat /sys/class/hwmon/hwmon*/power2_cap` for Fast PPT. 15000000 means 15 W.
 
 Some BIOS files with unlocked menus set the default to 50 W as well. Using this option on one of them puts the default back to 15 W.
 
@@ -367,7 +368,7 @@ python sd_apcb_tool.py dmi-export my_spi_dump.bin my_dmi_backup.json
 # Step 2: Import DMI into a clean raw SPI image (.bin, never a .fd)
 python sd_apcb_tool.py dmi-import clean_spi_image.bin restored.bin my_dmi_backup.json
 
-# Step 3: Flash the restored firmware via SPI programmer
+# Step 3: Flash the restored firmware via SPI programmer (use a 1.8 V adapter, see Flashing)
 flashrom -p ch341a_spi -w restored.bin
 ```
 
@@ -378,12 +379,43 @@ flashrom -p ch341a_spi -w restored.bin
 If your device is still working, back up your DMI data now:
 
 ```bash
-# Dump your SPI flash (16MB)
+# Dump your SPI flash (16MB). Use a 1.8 V adapter, see Flashing
 flashrom -p ch341a_spi -r my_backup.bin
 
 # Export DMI to a JSON file -- store this safely!
 python sd_apcb_tool.py dmi-export my_backup.bin my_dmi_backup.json
 ```
+
+**Without a programmer:** Valve's own flash tool on the Steam Deck can save the current BIOS to a file. In Desktop Mode, open Konsole and run:
+
+```bash
+cd /usr/share/jupiter_bios_updater
+sudo ./h2offt /home/deck/bios_backup.fd -O
+```
+
+I have not tested this, so check the result before you rely on it. The file should be exactly 16,777,216 bytes, and `dmi-export` should find your DMI data in it. If both are true, it is a raw image of the chip, even though the name ends in `.fd`, and this tool treats it as one.
+
+**Don't share a dump of your chip.** It contains your serial number.
+
+### USB Recovery (Steam Deck)
+
+The Steam Deck BIOS has a recovery mode that can install a stock BIOS from a USB stick, without a programmer. I have not tested it, and it does not work for every brick. The user in [issue #48](https://github.com/djanice1980/SD-APCB-Tool/issues/48) still needed a programmer.
+
+1. Get the stock `.fd` for your model: `F7A...` for LCD, `F7G...` for OLED. SteamOS has them in `/usr/share/jupiter_bios`. You can also download the newest `jupiter-hw-support-...pkg.tar.zst` from [Valve's package server](https://steamdeck-packages.steamos.cloud/archlinux-mirror/jupiter-main/os/x86_64/), open it with [7-Zip](https://www.7-zip.org/) and look in `usr/share/jupiter_bios`. Don't use the one with `T20` in its name.
+2. Copy it to a USB stick formatted as FAT32, and give it the name that the BIOS on your Steam Deck looks for:
+
+   | BIOS on the Steam Deck | File name |
+   |------------------------|-----------|
+   | LCD, F7A0102 to F7A0116 | `Chachani.fd` |
+   | LCD, F7A0119 to F7A0133 | `F7ARecovery.fd` |
+   | OLED, F7G0107 to F7G0114 | `F7GRecovery.fd` |
+
+   If you don't know the version of an LCD model, copy the file twice, once under each name.
+3. Turn the Steam Deck off, then connect the USB stick and the charger through a dock or hub.
+4. Hold Volume Down and the "..." button, press Power once, and keep holding the two buttons for a few seconds.
+5. Follow the recovery menu, and don't disconnect anything until it is done.
+
+The names come from Valve's BIOS files. The steps come from [Stanto's guide](https://www.stanto.com/games/unlocking-the-steam-deck-bios-for-under-voltage-and-over-clocking/). This installs a stock BIOS, so your memory and screen changes are gone afterward.
 
 ### GUI Usage
 
@@ -469,7 +501,26 @@ Steam Deck firmware files (`.fd`) are PE executables with Authenticode signature
 
 ## Flashing
 
+### Steam Deck -- stop SteamOS from replacing the BIOS
+
+**Do this before you flash.** SteamOS checks the BIOS version at every boot. On a Steam Deck LCD with F7A0102 to F7A0131, it automatically installs Valve's stock F7A0133, and your changes are gone. F7A0133 and OLED versions from F7G0100 are not replaced automatically, but Steam can still offer an update when Valve has a newer one.
+
+To block BIOS updates, switch to Desktop Mode, open Konsole and create this file. If you have never set a password, run `passwd` first.
+
+```bash
+sudo steamos-readonly disable
+sudo mkdir -p /foxnet/bios
+sudo touch /foxnet/bios/INHIBIT
+sudo steamos-readonly enable
+```
+
+A SteamOS update may remove the file. Check with `ls /foxnet/bios/INHIBIT` after each one, and create it again if it is missing. To allow BIOS updates again, delete it with `sudo rm /foxnet/bios/INHIBIT`, between the same two `steamos-readonly` commands.
+
+I read this from Valve's update script (`/usr/bin/jupiter-biosupdate`, package 20260930.1) and have not tested it on a Steam Deck. Valve can change it.
+
 ### Steam Deck -- SPI programmer (CH341A)
+
+**Use a 1.8 V adapter.** The Steam Deck's BIOS chip is a Winbond W25Q128JW, which runs at 1.65 to 1.95 V. CH341A programmers usually run at 3.3 V, and some put almost 5 V on the data lines. That can damage the chip. You need the programmer, a SOIC8 clip and a 1.8 V adapter that goes between them. They are often sold as a set.
 
 For raw `.bin` SPI dumps, use an SPI programmer. Never write a `.fd` file to the chip, even if it has been renamed to `.bin`:
 
@@ -488,6 +539,8 @@ Not confirmed to work. See [Firmware Signing](#firmware-signing-steam-deck) befo
 ### ROG Ally / Ally X -- SPI programmer
 
 ROG Ally devices require an SPI programmer (CH341A + SOIC8 clip) to flash modified firmware. Signing is not supported for ROG Ally devices.
+
+**Check the chip's voltage first.** Read the part number on your Ally's BIOS chip and look it up in the datasheet. If it is a 1.8 V chip, you need a 1.8 V adapter, as on the Steam Deck.
 
 **Start from a dump of your own chip.** It holds your device's serial number, which a BIOS download from ASUS does not have.
 
@@ -707,6 +760,8 @@ The same volume holds setup menus that Valve hides. All the Steam Deck versions 
 | AMD PBS | Board options: PCIe, GPU, Thunderbolt, voltages | A flag next to the menu's ID in the form browser |
 | AMD CBS | CPU, memory timing, GPU, power and USB options | Same as AMD PBS |
 
+**Newer versions have a smaller AMD CBS menu.** Valve removed the voltage offset (undervolt), forced clock, power throttler and memory debug options from it. They are there up to F7A0116 and gone from F7A0119 on, and in OLED versions from F7G0107 on. Unlocking the menu on those versions does not bring them back. They have their own undervolt settings in the normal BIOS menu instead, up to -50 mV. I don't have F7A0117 or F7A0118 to check.
+
 Many of these options are for AMD's reference boards and do nothing useful on a Steam Deck. Some of them, such as memory timing and voltage, can stop it from starting.
 
 The GUI shows these warnings under "BIOS Menu Warnings".
@@ -734,7 +789,7 @@ This tool modifies BIOS firmware. Incorrect use can brick your device. Always:
 
 1. **Back up your original BIOS** before any modification
 2. **Verify the output** using the analyze command before flashing
-3. **Have a recovery plan** (SPI programmer or crisis mode USB)
+3. **Have a recovery plan** (an SPI programmer with the right voltage; [USB recovery](#usb-recovery-steam-deck) does not work for every brick)
 4. This tool is provided as-is with no warranty
 
 ## Acknowledgments
@@ -743,4 +798,5 @@ This tool modifies BIOS firmware. Incorrect use can brick your device. Always:
 - DeckHD for their open-source BiosMaker and firmware analysis reference
 - DeckSight for the AMOLED screen replacement
 - [OpenDeckSight](https://github.com/Weldawadyathink/OpenDeckSight) for documenting the DeckSight controller changes and the `.fd` layout
+- [Stanto](https://www.stanto.com/games/unlocking-the-steam-deck-bios-for-under-voltage-and-over-clocking/) for the Steam Deck BIOS guide that covers backups, recovery and blocking BIOS updates
 - InsydeH2O documentation for the APCB architecture details
